@@ -1,0 +1,22 @@
+{
+  "name": "feishu-claude-bridge",
+  "version": "1.0.0",
+  "description": "",
+  "main": "bridge.js",
+  "scripts": {
+    "start": "node bridge.js",
+    "start:bg": "mkdir -p logs && nohup node bridge.js >> logs/bridge.log 2>&1 & sleep 1; if [ -f bridge.pid ]; then echo \"started pid=$(cat bridge.pid), log=logs/bridge.log\"; else echo '启动失败或仍在握手，看 logs/bridge.log'; fi",
+    "stop:bg": "kill $(cat bridge.pid) 2>/dev/null && rm -f bridge.pid && echo stopped || echo 'no pidfile'",
+    "logs": "tail -f logs/bridge.log",
+    "selftest": "node bridge.js --selftest"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "@larksuiteoapi/node-sdk": "^1.77.0",
+    "@zed-industries/claude-code-acp": "^0.16.1"
+  }
+}
