@@ -596,6 +596,17 @@ class TurnCard {
       data: { content, sequence: seq, uuid: `c_${this.cardId}_${seq}` },
     });
   }
+  /** 关闭流式模式（飞书要求走 settings API；流式期间整卡 PUT 改不动 header/config） */
+  close(summary) {
+    const seq = ++this.seq;
+    return client.cardkit.v1.card.settings({
+      path: { card_id: this.cardId },
+      data: {
+        settings: JSON.stringify({ config: { streaming_mode: false, summary: { content: summary } } }),
+        sequence: seq, uuid: `s_${this.cardId}_${seq}`,
+      },
+    });
+  }
   /** 整卡更新（步骤面板/页脚/定稿） */
   update(cardJson) {
     const seq = ++this.seq;
@@ -830,13 +841,16 @@ class ChatWorker {
       console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字 steps=${this.steps.length}`);
       const roster = state.roster?.[this.chatId] ?? {};
       if (this.turnCard && !this.streamBroken) {
-        // 定稿：整卡更新（步骤面板 + 正文 + 耗时脚注），并关闭 streaming_mode 去掉打字光标
-        const okFinal = await this.turnCard.update(
-          buildTurnCard({
-            steps: this.steps, body: out || noOut,
-            footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
-          }),
-        ).then(() => true).catch(() => false);
+        // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态（面板+正文+耗时脚注）
+        const okFinal = await (async () => {
+          await this.turnCard.close((out || noOut).replace(/\s+/g, ' ').trim().slice(0, 40));
+          return this.turnCard.update(
+            buildTurnCard({
+              steps: this.steps, body: out || noOut,
+              footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
+            }),
+          );
+        })().then(() => true).catch(() => false);
         this.turnDone.resolve();
         if (okFinal) {
           // 卡片 @ 不了人 → 仅当有对象时补发一条轻文本：提问人 + 正文里 @ 到的群成员
@@ -865,9 +879,10 @@ class ChatWorker {
       await removeReaction(messageId, eyeId);
       const errText = `⚠️ 回合失败: ${String(e?.message || e).slice(0, 300)}`;
       if (this.turnCard && !this.streamBroken) {
-        const ok = await this.turnCard.update(
-          buildTurnCard({ steps: this.steps, body: errText, streaming: false, done: true }),
-        ).then(() => true).catch(() => false);
+        const ok = await (async () => {
+          await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40));
+          return this.turnCard.update(buildTurnCard({ steps: this.steps, body: errText, streaming: false, done: true }));
+        })().then(() => true).catch(() => false);
         if (ok) this.turnDone.resolve();
         else await sendText(this.chatId, errText);
       } else {
