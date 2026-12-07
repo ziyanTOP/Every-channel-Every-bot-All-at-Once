@@ -687,7 +687,10 @@ class ChatWorker {
     this.lastPatchAt = 0;
     this.turnDone = deferred();
     const eyeId = await addReaction(messageId, REACTION_RECEIVED);
-    const promptText = context ? `${context}【当前 @ 你的消息】\n${text}` : text;
+    // 护栏：防止 Claude 用 Bash 直接调飞书 API 跨会话发消息（历史指令会被误执行）
+    const rule = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
+      + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n';
+    const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
     const timer = THINKING_MS > 0 ? setTimeout(() => {
