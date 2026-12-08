@@ -865,55 +865,47 @@ class ChatWorker {
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 30);
       console.log(`[card] 定稿标题: ${cardTitle} | 统计: ${stats || '无工具'}`);
       const noOutClean = noOut;
-      if (this.turnCard) {
-        // 定稿：非流式实体整卡 PUT 一次到位——header 换成 ✅ 总结，
-        // 正文首行同样写 ✅（万一 header 更新失败也能看到完成态）。
-        const doneBody = ['✅ ' + cardTitle, stats, (segBody.trim() || noOutClean)]
-          .filter(Boolean).join('\n\n');
-        const finalCard = buildTurnCard({
-          body: doneBody, title: cardTitle,
-          footer: `⏱ 本次回复耗时 ${dur}s`, done: true,
-        });
-        const okFinal = await this.turnCard.update(finalCard)
-          .then(() => true)
-          .catch((e) => { console.error('[card] 定稿失败:', errInfo(e)); return false; });
-        this.turnDone.resolve();
-        if (okFinal) {
-          console.log(`[card] 定稿成功 msg=${this.turnCard.messageId}`);
-          // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人（群聊还带上正文 @ 到的成员）
-          if (this.askerAt && cleanOut) {
-            const parts = [];
-            if (this.askerAt) parts.push(this.askerAt.trim());
-            if (isGroup) for (const n of findMentionNames(cleanOut)) {
-              if (roster[n] && n !== this.askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
-            }
-            if (parts.length) {
-              const atText = `${parts.join(' ')} 回复已完成，见上方卡片`;
-              console.log(`[at] 话题回复提醒: ${parts.length} 人 → msg=${this.turnCard.messageId || '(无卡片消息ID)'}`);
-              const replyTo = this.turnCard.messageId
-                ? client.im.v1.message.reply({
-                    path: { message_id: this.turnCard.messageId },
-                    data: {
-                      msg_type: 'text',
-                      content: JSON.stringify({ text: atText }),
-                      reply_in_thread: true,
-                    },
-                  })
-                : Promise.reject(new Error('no card message_id'));
-              replyTo.then(
-                () => console.log('[at] 话题回复成功'),
-                (e) => {
-                  console.error('[at] 话题回复失败:', errInfo(e), '→ 退回普通消息');
-                  sendText(this.chatId, atText).catch(() => {});
-                },
-              );
-            }
+      // 定稿必须落在卡片上：patch 原卡（重试一次）→ 失败发新卡 → 全失败才文本兜底
+      const doneBody = ['✅ ' + cardTitle, stats, (segBody.trim() || noOutClean)]
+        .filter(Boolean).join('\n\n');
+      const finalCard = buildTurnCard({
+        body: doneBody, title: cardTitle,
+        footer: `⏱ 本次回复耗时 ${dur}s`, done: true,
+      });
+      const deliveredMsg = await this.deliverCard(finalCard, this.turnCard);
+      this.turnDone.resolve();
+      if (deliveredMsg) {
+        console.log(`[card] 定稿成功 msg=${deliveredMsg}`);
+        // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人（群聊还带上正文 @ 到的成员）
+        if (this.askerAt && cleanOut) {
+          const parts = [];
+          if (this.askerAt) parts.push(this.askerAt.trim());
+          if (isGroup) for (const n of findMentionNames(cleanOut)) {
+            if (roster[n] && n !== this.askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
           }
-          return;
+          if (parts.length) {
+            const atText = `${parts.join(' ')} 回复已完成，见上方卡片`;
+            console.log(`[at] 话题回复提醒: ${parts.length} 人 → msg=${deliveredMsg}`);
+            const replyTo = client.im.v1.message.reply({
+              path: { message_id: deliveredMsg },
+              data: {
+                msg_type: 'text',
+                content: JSON.stringify({ text: atText }),
+                reply_in_thread: true,
+              },
+            });
+            replyTo.then(
+              () => console.log('[at] 话题回复成功'),
+              (e) => {
+                console.error('[at] 话题回复失败:', errInfo(e), '→ 退回普通消息');
+                sendText(this.chatId, atText).catch(() => {});
+              },
+            );
+          }
         }
-        // 长任务卡片实体过期等 → 定稿失败必须降级，不能让文本永远停在旧内容
-        console.error('[stream] 定稿回填失败 → 降级为文本消息发送');
+        return;
       }
+      console.error('[stream] 卡片定稿全部失败 → 降级为文本消息发送');
       const finalText = inlineMentions(this.askerAt + (cleanOut.trim() || noOutClean), roster);
       await sendChunks(this.chatId, finalText);
     } catch (e) {
@@ -922,16 +914,10 @@ class ChatWorker {
       console.error(`[turn] ✖ chat=${this.chatId} ${((Date.now() - this.turnStartAt) / 1000).toFixed(1)}s err=${String(e?.message || e).slice(0, 500)}`);
       await removeReaction(messageId, eyeId);
       const errText = `⚠️ 回合失败: ${String(e?.message || e).slice(0, 300)}`;
-      if (this.turnCard) {
-        const errCard = buildTurnCard({ body: errText, title: '回复失败', done: true });
-        const ok = await this.turnCard.update(errCard)
-          .then(() => true)
-          .catch((er) => { console.error('[card] 失败态定稿失败:', errInfo(er)); return false; });
-        if (ok) this.turnDone.resolve();
-        else await sendText(this.chatId, errText);
-      } else {
-        await sendText(this.chatId, errText);
-      }
+      const errCard = buildTurnCard({ body: errText, title: '回复失败', done: true });
+      const okMsg = await this.deliverCard(errCard, this.turnCard);
+      if (okMsg) this.turnDone.resolve();
+      else await sendText(this.chatId, errText);
     } finally {
       clearTimeout(timer);
       this.turnDone.resolve();   // 幂等：确保 producer 不悬挂
@@ -945,7 +931,36 @@ class ChatWorker {
     return liveDisplay(renderSegments(this.segs));
   }
 
-  /** 懒建本回合流式卡片；建卡失败 → streamBroken → 定稿走文本降级 */
+  /**
+   * 定稿/失败态交付：结果必须落在卡片上。
+   * patch 原卡（失败重试一次）→ 仍失败则发一张新卡承载 → 全失败返回 '' 由调用方文本兜底。
+   * 返回实际承载内容的卡片消息 id。
+   */
+  async deliverCard(cardJson, existing) {
+    if (existing?.messageId) {
+      for (let i = 0; i < 2; i++) {
+        try {
+          await existing.update(cardJson);
+          return existing.messageId;
+        } catch (e) {
+          console.error(`[card] 定稿 patch 失败(${i + 1}/2):`, errInfo(e));
+          await new Promise(r => setTimeout(r, 800));
+        }
+      }
+    }
+    try {
+      const r = await sendCard(this.chatId, cardJson);
+      const id = r?.messageId || r?.data?.message_id;
+      if (!id) throw new Error(r?.msg || 'send final card failed');
+      console.log(`[card] 原卡更新失败 → 已发新卡片承载最终内容 msg=${id}`);
+      return id;
+    } catch (e) {
+      console.error('[card] 新卡片发送也失败:', errInfo(e));
+      return '';
+    }
+  }
+
+  /** 懒建本回合卡片；建卡失败 → streamBroken 停回填，定稿时 deliverCard 直接发新卡 */
   ensureCard() {
     if (this.turnCard || this.streamBroken) return;
     const tc = new TurnCard(this.chatId);
