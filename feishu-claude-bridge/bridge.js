@@ -232,10 +232,16 @@ export function extractTitle(text) {
   return { title: m[1].trim().slice(0, 30), body: String(text).replace(/^\s*#T.*\n+/, '') };
 }
 
-/** 流式展示时隐藏尚未成型的 #T 行 */
+/** 流式展示层：空缓冲显示思考中（#T 行已在入 liveBuf 前过滤，这里只做兜底） */
 export function liveDisplay(s) {
-  const t = String(s || '').replace(/^\s*#T.*(\n|$)/, '');
+  const t = String(s || '');
   return t.trim() ? t : '💭 思考中…';
+}
+
+/** 飞书 SDK 报错提取 code/msg，日志用 */
+export function errInfo(e) {
+  const d = e?.response?.data;
+  return d ? `code=${d.code} msg=${d.msg}` : String(e?.message || e).slice(0, 200);
 }
 
 /** 正文里的 @人名 候选（排除 email/版本号等前面粘连单词的情况） */
@@ -587,6 +593,7 @@ class TurnCard {
       },
     });
     this.messageId = s?.data?.message_id || '';
+    console.log(`[card] 已创建 chat=${this.chatId} card_id=${this.cardId} msg=${this.messageId}`);
   }
   /** 流式正文（打字机动画），sequence 全局单调递增 */
   streamText(content) {
@@ -769,6 +776,10 @@ class ChatWorker {
     this.turnCard = null;
     this.cardStart = null;
     this.liveBuf = '';
+    this.headPending = true;   // 首行 #T 标题过滤状态
+    this.headBuf = '';
+    this.pushFrozen = false;   // liveBuf 超限：停发流式回填，但卡片仍可整卡定稿
+    this.toolCapLogged = false;
     this.streamBroken = false;
     this.turnBuf = '';
     this.sawToolSinceText = false;   // 工具事件后又来了新叙述段 → 段间补 \n\n
@@ -836,13 +847,15 @@ class ChatWorker {
       const out = this.turnBuf.trim();
       const noOut = `✅ 回合结束（${res?.stopReason ?? 'end_turn'}，无文本输出）`;
       const dur = ((Date.now() - this.turnStartAt) / 1000).toFixed(1);
-      console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字`);
+      console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字 tools=${this.toolEvents} live=${this.liveBuf.length}字`);
       const roster = state.roster?.[this.chatId] ?? {};
       const { title: agentTitle, body: cleanOut } = extractTitle(out);
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 15);
+      console.log(`[card] 定稿标题: ${cardTitle} (agent${agentTitle ? '给出' : '未给，用提问截断'})`);
       const noOutClean = noOut;
-      if (this.turnCard && !this.streamBroken) {
-        // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态（标题+正文+耗时脚注）
+      if (this.turnCard) {
+        // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态。
+        // 注意与 streamBroken 解耦：流式回填被限流不影响整卡 PUT 定稿。
         const okFinal = await (async () => {
           await this.turnCard.close(cardTitle || cleanOut.replace(/\s+/g, ' ').trim().slice(0, 40));
           return this.turnCard.update(
@@ -852,11 +865,12 @@ class ChatWorker {
             }),
           );
         })().then(() => true).catch((e) => {
-          console.error('[card final fail]', e?.response?.data?.msg || e?.message || e);
+          console.error('[card] 定稿失败:', errInfo(e));
           return false;
         });
         this.turnDone.resolve();
         if (okFinal) {
+          console.log(`[card] 定稿成功 msg=${this.turnCard.messageId}`);
           // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人 + 正文里 @ 到的群成员
           if (isGroup && AT_ASKER && cleanOut) {
             const parts = [];
@@ -865,8 +879,8 @@ class ChatWorker {
               if (roster[n] && n !== this.askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
             }
             if (parts.length) {
-              console.log(`[at] 话题回复提醒: ${parts.length} 人`);
               const atText = `${parts.join(' ')} 回复已完成，见上方卡片`;
+              console.log(`[at] 话题回复提醒: ${parts.length} 人 → msg=${this.turnCard.messageId || '(无卡片消息ID)'}`);
               const replyTo = this.turnCard.messageId
                 ? client.im.v1.message.reply({
                     path: { message_id: this.turnCard.messageId },
@@ -877,10 +891,13 @@ class ChatWorker {
                     },
                   })
                 : Promise.reject(new Error('no card message_id'));
-              replyTo.catch((e) => {
-                console.error('[thread reply fail]', e?.response?.data?.msg || e?.message || e);
-                sendText(this.chatId, atText).catch(() => {});   // 话题失败退回普通消息
-              });
+              replyTo.then(
+                () => console.log('[at] 话题回复成功'),
+                (e) => {
+                  console.error('[at] 话题回复失败:', errInfo(e), '→ 退回普通消息');
+                  sendText(this.chatId, atText).catch(() => {});
+                },
+              );
             }
           }
           return;
@@ -896,11 +913,11 @@ class ChatWorker {
       console.error(`[turn] ✖ chat=${this.chatId} ${((Date.now() - this.turnStartAt) / 1000).toFixed(1)}s err=${String(e?.message || e).slice(0, 160)}`);
       await removeReaction(messageId, eyeId);
       const errText = `⚠️ 回合失败: ${String(e?.message || e).slice(0, 300)}`;
-      if (this.turnCard && !this.streamBroken) {
+      if (this.turnCard) {
         const ok = await (async () => {
           await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40));
           return this.turnCard.update(buildTurnCard({ body: errText, streaming: false, done: true }));
-        })().then(() => true).catch(() => false);
+        })().then(() => true).catch((er) => { console.error('[card] 失败态定稿失败:', errInfo(er)); return false; });
         if (ok) this.turnDone.resolve();
         else await sendText(this.chatId, errText);
       } else {
@@ -914,7 +931,7 @@ class ChatWorker {
     }
   }
 
-  /** 懒建本回合流式卡片；失败 → streamBroken → 定稿走文本降级 */
+  /** 懒建本回合流式卡片；建卡失败 → streamBroken → 定稿走文本降级 */
   ensureCard() {
     if (this.turnCard || this.streamBroken) return;
     const tc = new TurnCard(this.chatId);
@@ -924,31 +941,31 @@ class ChatWorker {
       .catch((e) => {
         if (this.turnCard === tc) this.turnCard = null;
         this.streamBroken = true;
-        console.error('[stream fail]', e?.message || e);
+        console.error('[card] 建卡失败:', errInfo(e));
       });
   }
 
-  /** 回填流式正文（全量 setContent 语义，前缀增长 → 打字机效果） */
+  /** 回填流式正文（全量 setContent 语义，前缀增长 → 打字机效果）。失败仅停回填，不影响定稿 */
   async pushBody() {
-    if (this.streamBroken) return;
+    if (this.streamBroken || this.pushFrozen) return;
     if (!this.turnCard) this.ensureCard();
     await this.cardStart;
-    if (!this.turnCard || this.streamBroken) return;
+    if (!this.turnCard || this.streamBroken || this.pushFrozen) return;
     try {
       await this.turnCard.streamText(liveDisplay(this.liveBuf));
       this.lastPatchAt = Date.now();
     } catch (e) {
       this.streamBroken = true;
-      console.error('[stream fail]', e?.message || e);
+      console.error('[card] 流式回填失败(停回填,定稿仍走整卡PUT):', errInfo(e));
     }
   }
 
   /** 节流回填正文 */
   scheduleStreamPatch() {
-    if (this.streamBroken || !this.liveBuf) return;
-    if (this.liveBuf.length > 28000) {   // 超限飞书会拒 → 转文本降级
-      this.streamBroken = true;
-      console.error('[stream] 正文超限 → 降级为文本消息');
+    if (this.streamBroken || this.pushFrozen || !this.liveBuf) return;
+    if (this.liveBuf.length > 24000) {   // 接近飞书上限 → 冻结回填，定稿整卡替换兜底
+      this.pushFrozen = true;
+      console.log('[card] 活动流超 24000 字 → 冻结流式回填，定稿时整卡替换');
       return;
     }
     const wait = STREAM_THROTTLE_MS - (Date.now() - this.lastPatchAt);
@@ -968,23 +985,33 @@ class ChatWorker {
     this.lastActivityAt = Date.now();   // 任何 update 都视为活动，喂饱空闲超时
     const u = p.update;
     switch (u.sessionUpdate) {
-      case 'agent_message_chunk':
-        if (u.content?.type === 'text') {
-          if (this.turnBuf && this.sawToolSinceText) this.turnBuf += '\n\n';   // 多段叙述防粘连
-          this.sawToolSinceText = false;
-          this.turnBuf += u.content.text;
-          this.liveBuf += u.content.text;
-          this.scheduleStreamPatch();
+      case 'agent_message_chunk': {
+        if (u.content?.type !== 'text') break;
+        let t = u.content.text;
+        if (this.turnBuf && this.sawToolSinceText) this.turnBuf += '\n\n';   // 多段叙述防粘连
+        this.sawToolSinceText = false;
+        this.turnBuf += t;
+        // liveBuf 必须保持"前缀增长"，否则飞书流式 API 拒收 → #T 标题行在入缓冲前过滤掉
+        if (this.headPending) {
+          this.headBuf += t;
+          if (this.headBuf.startsWith('#T') && this.headBuf.indexOf('\n') === -1) break;  // 标题行未结束，暂扣
+          t = this.headBuf.startsWith('#T') ? this.headBuf.slice(this.headBuf.indexOf('\n') + 1) : this.headBuf;
+          this.headBuf = '';
+          this.headPending = false;
         }
+        if (t) this.liveBuf += t;
+        this.scheduleStreamPatch();
         break;
+      }
       case 'tool_call': {
         this.sawToolSinceText = true;
         const title = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ').slice(0, 120);
-        console.log(`[tool] ${title}`);
+        console.log(`[tool] #${this.toolEvents + 1} ${title}`);
         if (this.toolEvents < MAX_TOOL_EVENTS_PER_TURN) {
           this.toolEvents++;
           // 工作态实时活动流：引用行展示工具调用；定稿时整卡会被纯 turnBuf 替换
-          if (this.liveBuf.length < 26000) this.liveBuf += `\n\n> 🔧 ${title}\n\n`;
+          if (this.liveBuf.length < 20000) this.liveBuf += `\n\n> 🔧 ${title}\n\n`;
+          else if (!this.toolCapLogged) { this.toolCapLogged = true; console.log('[card] 活动流达上限，后续工具行不再入卡'); }
           this.scheduleStreamPatch();
         }
         if (SHOW_TOOL_PROGRESS && this.streamBroken) sendText(this.chatId, `🔧 ${title}`).catch(() => {});
@@ -992,7 +1019,7 @@ class ChatWorker {
       }
       case 'tool_call_update':
         this.sawToolSinceText = true;
-        if (u.status === 'failed' && this.liveBuf.length < 26000) {
+        if (u.status === 'failed' && this.liveBuf.length < 20000) {
           this.liveBuf += '\n> ❌ 工具调用失败\n\n';
           this.scheduleStreamPatch();
         }
@@ -1408,9 +1435,10 @@ function runSelfTest() {
   ok('extractTitle: absent → empty title', et2.title === '' && et2.body === '没有标题行的普通回复');
   const et3 = extractTitle('#T 这个标题超过了三十个字符的限制所以应该被截断处理所以需要更长的文本内容才能触发截断逻辑验证\n正文');
   ok('extractTitle: long title capped at 30', et3.title.length === 30);
-  ok('liveDisplay: hides partial #T line', liveDisplay('#T 正在生成') === '💭 思考中…'
-    && liveDisplay('#T 标题\n正文开始').trim() === '正文开始'
-    && liveDisplay('普通正文').trim() === '普通正文');
+  ok('liveDisplay: empty shows thinking, else passthrough', liveDisplay('') === '💭 思考中…'
+    && liveDisplay('  ').trim() === '💭 思考中…' && liveDisplay('普通正文').trim() === '普通正文');
+  ok('errInfo: extracts feishu code/msg', errInfo({ response: { data: { code: 9502, msg: 'rate limit' } } }) === 'code=9502 msg=rate limit'
+    && errInfo(new Error('boom')) === 'boom');
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
