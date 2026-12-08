@@ -242,7 +242,7 @@ export function liveDisplay(s) {
 export function classifyTool(title) {
   const t = String(title).toLowerCase();
   if (/(delete|remove|rm\s)/.test(t)) return 'del';
-  if (/(command|shell|bash|exec|run\s)/.test(t)) return 'cmd';
+  if (/(command|shell|bash|exec|run\s|terminal)/.test(t)) return 'cmd';
   if (/(write|create)/.test(t)) return 'write';
   if (/(edit|update|replace|patch)/.test(t)) return 'edit';
   return 'other';
@@ -1478,6 +1478,7 @@ function runSelfTest() {
   ok('errInfo: extracts feishu code/msg', errInfo({ response: { data: { code: 9502, msg: 'rate limit' } } }) === 'code=9502 msg=rate limit'
     && errInfo(new Error('boom')) === 'boom');
   ok('classifyTool: buckets', classifyTool('Run command: npm test') === 'cmd'
+    && classifyTool('Terminal') === 'cmd'
     && classifyTool('Write to file: a.ts') === 'write' && classifyTool('Edit file: b.ts') === 'edit'
     && classifyTool('Delete file: c.ts') === 'del' && classifyTool('Read from file: d.ts') === 'other');
   ok('statsLine: only non-zero buckets', statsLine({ tools: 0 }) === ''
