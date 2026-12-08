@@ -232,10 +232,32 @@ export function extractTitle(text) {
   return { title: m[1].trim().slice(0, 30), body: String(text).replace(/^\s*#T.*\n+/, '') };
 }
 
-/** 流式展示层：空缓冲显示思考中（#T 行已在入 liveBuf 前过滤，这里只做兜底） */
+/** 流式展示层：空缓冲显示思考中（#T 行已在入缓冲前过滤，这里只做兜底） */
 export function liveDisplay(s) {
   const t = String(s || '');
   return t.trim() ? t : '💭 思考中…';
+}
+
+/** 工具标题分类 → 统计桶 */
+export function classifyTool(title) {
+  const t = String(title).toLowerCase();
+  if (/(delete|remove|rm\s)/.test(t)) return 'del';
+  if (/(command|shell|bash|exec|run\s)/.test(t)) return 'cmd';
+  if (/(write|create)/.test(t)) return 'write';
+  if (/(edit|update|replace|patch)/.test(t)) return 'edit';
+  return 'other';
+}
+
+/** 定稿首行：活动统计摘要（无工具则空串） */
+export function statsLine(s) {
+  if (!s.tools) return '';
+  const bits = [`${s.tools} 次工具调用`];
+  if (s.cmd) bits.push(`${s.cmd} 命令`);
+  if (s.write) bits.push(`${s.write} 写文件`);
+  if (s.edit) bits.push(`${s.edit} 改文件`);
+  if (s.del) bits.push(`${s.del} 删文件`);
+  if (s.other) bits.push(`${s.other} 其他`);
+  return `🔨 本次 ${bits.join(' · ')}`;
 }
 
 /** 飞书 SDK 报错提取 code/msg，日志用 */
@@ -640,7 +662,6 @@ class ChatWorker {
     this.dead = false;
     this.turnBuf = '';
     this.turnActive = false;
-    this.toolEvents = 0;
     this.lastPlanAt = 0;
     this.pendingPermission = null;
     this.askerAt = '';
@@ -648,7 +669,7 @@ class ChatWorker {
     this.lastAsker = '';
     this.turnCard = null;
     this.cardStart = null;
-    this.liveBuf = '';   // 工作中展示流（文字 + 工具活动行），定稿时被 turnBuf 替换
+    this.liveText = '';  // 纯聊天回合的流式文字（一旦用了工具就不再更新）
     this.turnDone = null;
     this.lastPatchAt = 0;
     this.patchTimer = null;
@@ -769,7 +790,6 @@ class ChatWorker {
     this.turnStartAt = Date.now();
     this.askerName = senderName;
     console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup}`);
-    this.toolEvents = 0;
     // 回复自动 @ 提问人（群聊+单聊都提醒；<at> 留空文案时飞书自动渲染姓名）
     this.askerAt = AT_ASKER ? atPrefix(openId) : '';
 
@@ -777,11 +797,14 @@ class ChatWorker {
     this.lastAsker = openId;
     this.turnCard = null;
     this.cardStart = null;
-    this.liveBuf = '';
+    this.liveText = '';
+    this.liveLine = '';      // 工作态单行状态：⏳ 最新工具动作
+    this.usedTool = false;
+    this.finalSegStart = 0;  // 最后一次工具调用之后的文字 = 最终答复段
+    this.stats = { tools: 0, cmd: 0, write: 0, edit: 0, del: 0, other: 0 };
     this.headPending = true;   // 首行 #T 标题过滤状态
     this.headBuf = '';
-    this.pushFrozen = false;   // liveBuf 超限：停发流式回填，但卡片仍可整卡定稿
-    this.toolCapLogged = false;
+    this.pushFrozen = false;   // 展示缓冲超限：停发流式回填，卡片仍可整卡定稿
     this.streamBroken = false;
     this.turnBuf = '';
     this.sawToolSinceText = false;   // 工具事件后又来了新叙述段 → 段间补 \n\n
@@ -847,13 +870,17 @@ class ChatWorker {
       await removeReaction(messageId, eyeId);
       await addReaction(messageId, REACTION_DONE);
       const out = this.turnBuf.trim();
+      // 最终答复段 = 最后一次工具调用之后的文字（工具间的叙述只留日志不上卡）
+      const finalSeg = (this.usedTool ? this.turnBuf.slice(this.finalSegStart) : out).trim() || out;
       const noOut = `✅ 回合结束（${res?.stopReason ?? 'end_turn'}，无文本输出）`;
       const dur = ((Date.now() - this.turnStartAt) / 1000).toFixed(1);
-      console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字 tools=${this.toolEvents} live=${this.liveBuf.length}字`);
+      console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字 final=${finalSeg.length}字 tools=${this.stats.tools}`);
       const roster = state.roster?.[this.chatId] ?? {};
-      const { title: agentTitle, body: cleanOut } = extractTitle(out);
+      const { title: agentTitle, body: segBody } = extractTitle(finalSeg);
+      const stats = statsLine(this.stats);
+      const cleanOut = stats ? `${stats}\n\n${segBody}`.trim() : segBody;
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 15);
-      console.log(`[card] 定稿标题: ${cardTitle} (agent${agentTitle ? '给出' : '未给，用提问截断'})`);
+      console.log(`[card] 定稿标题: ${cardTitle} | 统计: ${stats || '无工具'}`);
       const noOutClean = noOut;
       if (this.turnCard) {
         // 定稿：settings 关流式 → 等待服务端解锁生效 → 整卡 swap-in。
@@ -936,12 +963,18 @@ class ChatWorker {
     }
   }
 
+  /** 工作态展示内容：用过工具 → 单行最新动作；纯聊天 → 流式文字 */
+  displayBody() {
+    if (this.usedTool) return this.liveLine || '💭 思考中…';
+    return liveDisplay(this.liveText);
+  }
+
   /** 懒建本回合流式卡片；建卡失败 → streamBroken → 定稿走文本降级 */
   ensureCard() {
     if (this.turnCard || this.streamBroken) return;
     const tc = new TurnCard(this.chatId);
     this.turnCard = tc;
-    this.cardStart = tc.start(buildTurnCard({ body: liveDisplay(this.liveBuf) }))
+    this.cardStart = tc.start(buildTurnCard({ body: this.displayBody() }))
       .then(() => { this.lastPatchAt = Date.now(); })
       .catch((e) => {
         if (this.turnCard === tc) this.turnCard = null;
@@ -950,14 +983,14 @@ class ChatWorker {
       });
   }
 
-  /** 回填流式正文（全量 setContent 语义，前缀增长 → 打字机效果）。失败仅停回填，不影响定稿 */
+  /** 回填流式正文。失败仅停回填，不影响定稿 */
   async pushBody() {
     if (this.streamBroken || this.pushFrozen) return;
     if (!this.turnCard) this.ensureCard();
     await this.cardStart;
     if (!this.turnCard || this.streamBroken || this.pushFrozen) return;
     try {
-      await this.turnCard.streamText(liveDisplay(this.liveBuf));
+      await this.turnCard.streamText(this.displayBody());
       this.lastPatchAt = Date.now();
     } catch (e) {
       this.streamBroken = true;
@@ -967,10 +1000,10 @@ class ChatWorker {
 
   /** 节流回填正文 */
   scheduleStreamPatch() {
-    if (this.streamBroken || this.pushFrozen || !this.liveBuf) return;
-    if (this.liveBuf.length > 24000) {   // 接近飞书上限 → 冻结回填，定稿整卡替换兜底
+    if (this.streamBroken || this.pushFrozen || !this.displayBody()) return;
+    if (this.liveText.length > 24000 && !this.usedTool) {   // 纯聊天超长 → 冻结回填，定稿整卡替换兜底
       this.pushFrozen = true;
-      console.log('[card] 活动流超 24000 字 → 冻结流式回填，定稿时整卡替换');
+      console.log('[card] 流式文字超 24000 字 → 冻结回填，定稿时整卡替换');
       return;
     }
     const wait = STREAM_THROTTLE_MS - (Date.now() - this.lastPatchAt);
@@ -996,7 +1029,8 @@ class ChatWorker {
         if (this.turnBuf && this.sawToolSinceText) this.turnBuf += '\n\n';   // 多段叙述防粘连
         this.sawToolSinceText = false;
         this.turnBuf += t;
-        // liveBuf 必须保持"前缀增长"，否则飞书流式 API 拒收 → #T 标题行在入缓冲前过滤掉
+        // 用过工具后中间叙述不再上卡（定稿只放最终答复段）；纯聊天回合照常流式
+        if (this.usedTool) break;
         if (this.headPending) {
           this.headBuf += t;
           if (this.headBuf.startsWith('#T') && this.headBuf.indexOf('\n') === -1) break;  // 标题行未结束，暂扣
@@ -1004,28 +1038,27 @@ class ChatWorker {
           this.headBuf = '';
           this.headPending = false;
         }
-        if (t) this.liveBuf += t;
+        if (t) this.liveText += t;
         this.scheduleStreamPatch();
         break;
       }
       case 'tool_call': {
         this.sawToolSinceText = true;
         const title = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ').slice(0, 120);
-        console.log(`[tool] #${this.toolEvents + 1} ${title}`);
-        if (this.toolEvents < MAX_TOOL_EVENTS_PER_TURN) {
-          this.toolEvents++;
-          // 工作态实时活动流：引用行展示工具调用；定稿时整卡会被纯 turnBuf 替换
-          if (this.liveBuf.length < 20000) this.liveBuf += `\n\n> 🔧 ${title}\n\n`;
-          else if (!this.toolCapLogged) { this.toolCapLogged = true; console.log('[card] 活动流达上限，后续工具行不再入卡'); }
-          this.scheduleStreamPatch();
-        }
+        this.stats.tools++;
+        this.stats[classifyTool(title)]++;
+        console.log(`[tool] #${this.stats.tools} ${title}`);
+        this.usedTool = true;
+        this.finalSegStart = this.turnBuf.length;   // 此后的文字才是最终答复候选段
+        this.liveLine = `⏳ ${title}`;              // 单行状态：始终只显示最新动作
+        this.scheduleStreamPatch();
         if (SHOW_TOOL_PROGRESS && this.streamBroken) sendText(this.chatId, `🔧 ${title}`).catch(() => {});
         break;
       }
       case 'tool_call_update':
         this.sawToolSinceText = true;
-        if (u.status === 'failed' && this.liveBuf.length < 20000) {
-          this.liveBuf += '\n> ❌ 工具调用失败\n\n';
+        if (u.status === 'failed') {
+          this.liveLine = `❌ ${this.liveLine.replace(/^[⏳❌✅]\s*/, '') || '工具调用失败'}`;
           this.scheduleStreamPatch();
         }
         break;
@@ -1444,6 +1477,11 @@ function runSelfTest() {
     && liveDisplay('  ').trim() === '💭 思考中…' && liveDisplay('普通正文').trim() === '普通正文');
   ok('errInfo: extracts feishu code/msg', errInfo({ response: { data: { code: 9502, msg: 'rate limit' } } }) === 'code=9502 msg=rate limit'
     && errInfo(new Error('boom')) === 'boom');
+  ok('classifyTool: buckets', classifyTool('Run command: npm test') === 'cmd'
+    && classifyTool('Write to file: a.ts') === 'write' && classifyTool('Edit file: b.ts') === 'edit'
+    && classifyTool('Delete file: c.ts') === 'del' && classifyTool('Read from file: d.ts') === 'other');
+  ok('statsLine: only non-zero buckets', statsLine({ tools: 0 }) === ''
+    && statsLine({ tools: 12, cmd: 8, write: 2, edit: 0, del: 1, other: 0 }) === '🔨 本次 12 次工具调用 · 8 命令 · 2 写文件 · 1 删文件');
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
