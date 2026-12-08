@@ -638,6 +638,20 @@ class TurnCard {
       },
     });
   }
+  /** 定稿 swap：新建非流式实体并把原消息指过去（流式实体的 header 被飞书永久锁死，整卡 PUT 会静默忽略标题变更） */
+  async swap(finalJson) {
+    const r = await client.cardkit.v1.card.create({
+      data: { type: 'card_json', data: JSON.stringify(finalJson) },
+    });
+    const newId = r?.data?.card_id;
+    if (!newId) throw new Error(r?.msg || 'swap create failed');
+    await client.im.v1.message.patch({
+      path: { message_id: this.messageId },
+      data: { content: JSON.stringify({ type: 'card', data: { card_id: newId } }) },
+    });
+    console.log(`[card] swap 完成 ${this.cardId} → ${newId}`);
+    this.cardId = newId;
+  }
   /** 整卡更新（步骤面板/页脚/定稿） */
   update(cardJson) {
     const seq = ++this.seq;
@@ -890,14 +904,14 @@ class ChatWorker {
           footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
         });
         const okFinal = await (async () => {
-          await this.turnCard.close(cardTitle || cleanOut.replace(/\s+/g, ' ').trim().slice(0, 40));
-          await sleep(800);
-          await this.turnCard.update(finalCard);
-          await sleep(800);
-          return this.turnCard.update(finalCard);
+          await this.turnCard.close(cardTitle || cleanOut.replace(/\s+/g, ' ').trim().slice(0, 40)).catch(() => {});
+          await this.turnCard.swap(finalCard);
         })().then(() => true).catch((e) => {
-          console.error('[card] 定稿失败:', errInfo(e));
-          return false;
+          console.error('[card] swap 定稿失败:', errInfo(e), '→ 退回整卡 PUT');
+          return this.turnCard.update(finalCard).then(() => true).catch((e2) => {
+            console.error('[card] 整卡 PUT 也失败:', errInfo(e2));
+            return false;
+          });
         });
         this.turnDone.resolve();
         if (okFinal) {
@@ -946,9 +960,8 @@ class ChatWorker {
       const errText = `⚠️ 回合失败: ${String(e?.message || e).slice(0, 300)}`;
       if (this.turnCard) {
         const ok = await (async () => {
-          await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40));
-          await sleep(800);
-          return this.turnCard.update(buildTurnCard({ body: errText, streaming: false, done: true }));
+          await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40)).catch(() => {});
+          await this.turnCard.swap(buildTurnCard({ body: errText, streaming: false, done: true }));
         })().then(() => true).catch((er) => { console.error('[card] 失败态定稿失败:', errInfo(er)); return false; });
         if (ok) this.turnDone.resolve();
         else await sendText(this.chatId, errText);
