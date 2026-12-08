@@ -270,7 +270,7 @@ export function classifyTool(title) {
   return 'other';
 }
 
-/** 定稿首行：活动统计摘要（无工具则空串） */
+/** 定稿首行：活动统计摘要（无工具则空串；"其他"直接点名是什么工具） */
 export function statsLine(s) {
   if (!s.tools) return '';
   const bits = [`${s.tools} 次工具调用`];
@@ -279,7 +279,10 @@ export function statsLine(s) {
   if (s.write) bits.push(`${s.write} 写文件`);
   if (s.edit) bits.push(`${s.edit} 改文件`);
   if (s.del) bits.push(`${s.del} 删文件`);
-  if (s.other) bits.push(`${s.other} 其他`);
+  if (s.other) {
+    const names = (s.otherNames ?? []).slice(0, 3).join('、');
+    bits.push(`${s.other} 其他${names ? `（${names}${s.other > 3 ? ' 等' : ''}）` : ''}`);
+  }
   return `🔨 本次 ${bits.join(' · ')}`;
 }
 
@@ -792,7 +795,7 @@ class ChatWorker {
     this.segs = [];        // 卡片展示段：文字段 + 工具段（tool_call_update 原地改状态）
     this.usedTool = false;
     this.finalSegStart = 0;  // 最后一次工具调用之后的文字 = 最终答复段
-    this.stats = { tools: 0, cmd: 0, read: 0, write: 0, edit: 0, del: 0, other: 0 };
+    this.stats = { tools: 0, cmd: 0, read: 0, write: 0, edit: 0, del: 0, other: 0, otherNames: [] };
     this.headPending = true;   // 段首 #T 标题过滤状态（每次 tool_call 后重置）
     this.headBuf = '';
     // 卡片标题：工作态=提问预览，定稿换成 agent 的 #T 总结（非流式实体 header 可改）
@@ -878,9 +881,9 @@ class ChatWorker {
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 30);
       console.log(`[card] 定稿标题: ${cardTitle} | 统计: ${stats || '无工具'}`);
       const noOutClean = noOut;
-      // 定稿必须落在卡片上：patch 原卡（重试一次）→ 失败发新卡 → 全失败才文本兜底
-      const doneBody = ['✅ ' + cardTitle, stats, (segBody.trim() || noOutClean)]
-        .filter(Boolean).join('\n\n');
+      // 定稿必须落在卡片上：patch 原卡（重试一次）→ 失败发新卡 → 全失败才文本兜底。
+      // header 已可正常更新，正文不再重复 ✅ 标题行。
+      const doneBody = [stats, (segBody.trim() || noOutClean)].filter(Boolean).join('\n\n');
       const finalCard = buildTurnCard({
         body: doneBody, title: cardTitle,
         footer: `⏱ 本次回复耗时 ${dur}s`, done: true,
@@ -1073,7 +1076,9 @@ class ChatWorker {
         const full = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ');
         const title = full.slice(0, 120);          // 卡片单行展示用，保持短
         this.stats.tools++;
-        this.stats[classifyTool(title)]++;
+        const bucket = classifyTool(title);
+        this.stats[bucket]++;
+        if (bucket === 'other') this.stats.otherNames.push(title.slice(0, 24));   // 定稿统计点名
         console.log(`[tool] #${this.stats.tools} ${full.slice(0, 500)}`);   // 日志放宽到 500 字
         this.usedTool = true;
         this.finalSegStart = this.turnBuf.length;   // 此后的文字才是最终答复候选段
@@ -1536,6 +1541,9 @@ function runSelfTest() {
     && classifyTool('Mystery Tool') === 'other');
   ok('statsLine: only non-zero buckets', statsLine({ tools: 0 }) === ''
     && statsLine({ tools: 12, cmd: 8, read: 3, write: 2, edit: 0, del: 1, other: 0 }) === '🔨 本次 12 次工具调用 · 8 命令 · 3 读取 · 2 写文件 · 1 删文件');
+  ok('statsLine: names the other bucket', statsLine({ tools: 5, cmd: 4, other: 1, otherNames: ['Task'] }) === '🔨 本次 5 次工具调用 · 4 命令 · 1 其他（Task）'
+    && statsLine({ tools: 7, cmd: 4, other: 3, otherNames: ['Task', 'Agent', 'Web'] }) === '🔨 本次 7 次工具调用 · 4 命令 · 3 其他（Task、Agent、Web）'
+    && statsLine({ tools: 8, cmd: 4, other: 4, otherNames: ['Task', 'Agent', 'Web', 'MCP'] }) === '🔨 本次 8 次工具调用 · 4 命令 · 4 其他（Task、Agent、Web 等）');
   ok('stripTLines: removes #T lines anywhere', stripTLines('先看代码\n#T 本次任务概括\n\n正文') === '先看代码\n正文'
     && stripTLines('普通回复') === '普通回复'
     && renderSegments([{ type: 'text', text: '叙述\n#T 漏网标题\n答复' }]) === '叙述\n答复');
