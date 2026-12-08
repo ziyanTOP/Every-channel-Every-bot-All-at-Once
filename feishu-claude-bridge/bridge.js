@@ -266,8 +266,6 @@ export function errInfo(e) {
   return d ? `code=${d.code} msg=${d.msg}` : String(e?.message || e).slice(0, 200);
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 /** 正文里的 @人名 候选（排除 email/版本号等前面粘连单词的情况） */
 export function findMentionNames(text) {
   const out = [];
