@@ -636,21 +636,7 @@ class TurnCard {
       },
     });
   }
-  /** 定稿 swap：新建非流式实体并把原消息指过去（流式实体的 header 被飞书永久锁死，整卡 PUT 会静默忽略标题变更） */
-  async swap(finalJson) {
-    const r = await client.cardkit.v1.card.create({
-      data: { type: 'card_json', data: JSON.stringify(finalJson) },
-    });
-    const newId = r?.data?.card_id;
-    if (!newId) throw new Error(r?.msg || 'swap create failed');
-    await client.im.v1.message.patch({
-      path: { message_id: this.messageId },
-      data: { content: JSON.stringify({ type: 'card', data: { card_id: newId } }) },
-    });
-    console.log(`[card] swap 完成 ${this.cardId} → ${newId}`);
-    this.cardId = newId;
-  }
-  /** 整卡更新（步骤面板/页脚/定稿） */
+  /** 整卡更新（定稿正文/页脚；注意流式实体的 header 被飞书锁死，改 header 无效） */
   update(cardJson) {
     const seq = ++this.seq;
     return client.cardkit.v1.card.update({
@@ -809,13 +795,15 @@ class ChatWorker {
     this.lastAsker = openId;
     this.turnCard = null;
     this.cardStart = null;
-    this.liveText = '';
-    this.liveLine = '';      // 工作态单行状态：⏳ 最新工具动作
+    this.liveText = '';    // 流式正文缓冲（append-only，打字机安全）
     this.usedTool = false;
     this.finalSegStart = 0;  // 最后一次工具调用之后的文字 = 最终答复段
     this.stats = { tools: 0, cmd: 0, write: 0, edit: 0, del: 0, other: 0 };
-    this.headPending = true;   // 首行 #T 标题过滤状态
+    this.headPending = true;   // 段首 #T 标题过滤状态（每次 tool_call 后重置）
     this.headBuf = '';
+    this.headSep = '';
+    // 卡片标题在建卡时写死为提问预览（飞书流式实体 header 锁死，后续改不动）
+    this.qPreview = String(text).replace(/\s+/g, ' ').trim().slice(0, 15) || 'Claude 回复';
     this.pushFrozen = false;   // 展示缓冲超限：停发流式回填，卡片仍可整卡定稿
     this.streamBroken = false;
     this.turnBuf = '';
@@ -826,7 +814,7 @@ class ChatWorker {
     // 护栏：防止 Claude 用 Bash 直接调飞书 API 跨会话发消息（历史指令会被误执行）
     const rule = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
       + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
-      + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，将显示为卡片标题），然后空一行再写正文。\n';
+      + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片正文首行的完成态摘要），然后空一行再写正文。\n';
     const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
@@ -895,21 +883,20 @@ class ChatWorker {
       console.log(`[card] 定稿标题: ${cardTitle} | 统计: ${stats || '无工具'}`);
       const noOutClean = noOut;
       if (this.turnCard) {
-        // 定稿：settings 关流式 → 等待服务端解锁生效 → 整卡 swap-in。
-        // 飞书流式期间 header 锁定（settings/update 存在传播竞态），双写一次确保标题换掉。
+        // 定稿：流式实体 header 被飞书永久锁死（建卡时即提问预览，改不动）→
+        // 完成态放正文首行「✅ 摘要」，settings 关流式后整卡 PUT 更新正文+页脚。
+        const doneBody = ['✅ ' + cardTitle, stats, (segBody.trim() || noOutClean)]
+          .filter(Boolean).join('\n\n');
         const finalCard = buildTurnCard({
-          body: cleanOut.trim() || noOutClean, title: cardTitle,
+          body: doneBody, title: this.qPreview,
           footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
         });
         const okFinal = await (async () => {
-          await this.turnCard.close(cardTitle || cleanOut.replace(/\s+/g, ' ').trim().slice(0, 40)).catch(() => {});
-          await this.turnCard.swap(finalCard);
+          await this.turnCard.close(cardTitle || doneBody.replace(/\s+/g, ' ').trim().slice(0, 40));
+          await this.turnCard.update(finalCard);
         })().then(() => true).catch((e) => {
-          console.error('[card] swap 定稿失败:', errInfo(e), '→ 退回整卡 PUT');
-          return this.turnCard.update(finalCard).then(() => true).catch((e2) => {
-            console.error('[card] 整卡 PUT 也失败:', errInfo(e2));
-            return false;
-          });
+          console.error('[card] 定稿失败:', errInfo(e));
+          return false;
         });
         this.turnDone.resolve();
         if (okFinal) {
@@ -957,9 +944,10 @@ class ChatWorker {
       await removeReaction(messageId, eyeId);
       const errText = `⚠️ 回合失败: ${String(e?.message || e).slice(0, 300)}`;
       if (this.turnCard) {
+        const errCard = buildTurnCard({ body: errText, title: this.qPreview, streaming: false, done: true });
         const ok = await (async () => {
           await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40)).catch(() => {});
-          await this.turnCard.swap(buildTurnCard({ body: errText, streaming: false, done: true }));
+          await this.turnCard.update(errCard);
         })().then(() => true).catch((er) => { console.error('[card] 失败态定稿失败:', errInfo(er)); return false; });
         if (ok) this.turnDone.resolve();
         else await sendText(this.chatId, errText);
@@ -974,9 +962,8 @@ class ChatWorker {
     }
   }
 
-  /** 工作态展示内容：用过工具 → 单行最新动作；纯聊天 → 流式文字 */
+  /** 工作态展示内容：全程流式纯文字（工具行不上卡，只进日志） */
   displayBody() {
-    if (this.usedTool) return this.liveLine || '💭 思考中…';
     return liveDisplay(this.liveText);
   }
 
@@ -985,7 +972,7 @@ class ChatWorker {
     if (this.turnCard || this.streamBroken) return;
     const tc = new TurnCard(this.chatId);
     this.turnCard = tc;
-    this.cardStart = tc.start(buildTurnCard({ body: this.displayBody() }))
+    this.cardStart = tc.start(buildTurnCard({ body: this.displayBody(), title: this.qPreview }))
       .then(() => { this.lastPatchAt = Date.now(); })
       .catch((e) => {
         if (this.turnCard === tc) this.turnCard = null;
@@ -1012,7 +999,7 @@ class ChatWorker {
   /** 节流回填正文 */
   scheduleStreamPatch() {
     if (this.streamBroken || this.pushFrozen || !this.displayBody()) return;
-    if (this.liveText.length > 24000 && !this.usedTool) {   // 纯聊天超长 → 冻结回填，定稿整卡替换兜底
+    if (this.liveText.length > 24000) {   // 流式文字超长 → 冻结回填，定稿整卡 PUT 兜底
       this.pushFrozen = true;
       console.log('[card] 流式文字超 24000 字 → 冻结回填，定稿时整卡替换');
       return;
@@ -1037,19 +1024,21 @@ class ChatWorker {
       case 'agent_message_chunk': {
         if (u.content?.type !== 'text') break;
         let t = u.content.text;
-        if (this.turnBuf && this.sawToolSinceText) this.turnBuf += '\n\n';   // 多段叙述防粘连
+        const sep = (this.turnBuf && this.sawToolSinceText) ? '\n\n' : '';   // 多段叙述防粘连
         this.sawToolSinceText = false;
-        this.turnBuf += t;
-        // 用过工具后中间叙述不再上卡（定稿只放最终答复段）；纯聊天回合照常流式
-        if (this.usedTool) break;
+        this.turnBuf += sep + t;
+        // 所有叙述段都流式上卡（append-only）；每段开头做 #T 标题行过滤
         if (this.headPending) {
+          if (!this.headBuf) this.headSep = this.liveText ? sep : '';
           this.headBuf += t;
           if (this.headBuf.startsWith('#T') && this.headBuf.indexOf('\n') === -1) break;  // 标题行未结束，暂扣
           t = this.headBuf.startsWith('#T') ? this.headBuf.slice(this.headBuf.indexOf('\n') + 1) : this.headBuf;
           this.headBuf = '';
           this.headPending = false;
+          if (t) this.liveText += this.headSep + t;
+        } else if (t) {
+          this.liveText += sep + t;
         }
-        if (t) this.liveText += t;
         this.scheduleStreamPatch();
         break;
       }
@@ -1062,17 +1051,15 @@ class ChatWorker {
         console.log(`[tool] #${this.stats.tools} ${full.slice(0, 500)}`);   // 日志放宽到 500 字
         this.usedTool = true;
         this.finalSegStart = this.turnBuf.length;   // 此后的文字才是最终答复候选段
-        this.liveLine = `⏳ ${title}`;              // 单行状态：始终只显示最新动作
+        this.headPending = true;                    // 新段开头重新过滤 #T 行
+        this.headBuf = '';
         this.scheduleStreamPatch();
         if (SHOW_TOOL_PROGRESS && this.streamBroken) sendText(this.chatId, `🔧 ${title}`).catch(() => {});
         break;
       }
       case 'tool_call_update':
         this.sawToolSinceText = true;
-        if (u.status === 'failed') {
-          this.liveLine = `❌ ${this.liveLine.replace(/^[⏳❌✅]\s*/, '') || '工具调用失败'}`;
-          this.scheduleStreamPatch();
-        }
+        if (u.status === 'failed') console.log(`[tool] ✖ 工具失败: ${String(u.title || '').slice(0, 120)}`);
         break;
       case 'plan': {
         this.sawToolSinceText = true;
@@ -1467,10 +1454,11 @@ function runSelfTest() {
   ok('settled card: marks chosen', settled.body.elements.some(el => el.text?.content?.includes('←')));
 
   // 回合流式卡片：步骤面板 + 流式正文 + 定稿
-  const tc1 = buildTurnCard({ body: '答案**加粗**\n\n> 🔧 npm test\n\n继续说明' });
+  const tc1 = buildTurnCard({ body: '答案**加粗**\n\n> 🔧 npm test\n\n继续说明', title: '帮我修一下漏斗' });
   ok('turncard: single stream element', tc1.body.elements.length === 1
     && tc1.body.elements[0].element_id === 'stream_md' && tc1.body.elements[0].content.includes('加粗'));
-  ok('turncard: streaming on while working', tc1.config.streaming_mode === true && tc1.header.title.content.includes('工作中'));
+  ok('turncard: working header = question preview', tc1.config.streaming_mode === true
+    && tc1.header.title.content === '💭 帮我修一下漏斗');
   const tc2 = buildTurnCard({ body: 'x', footer: '⏱ 本次回复耗时 3.2s', streaming: false, done: true });
   ok('turncard: finalized closes stream', tc2.config.streaming_mode === false
     && tc2.header.title.content.includes('完成') && tc2.body.elements.some(e => e.tag === 'note'));
