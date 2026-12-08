@@ -539,22 +539,8 @@ const workers = new Map(); // chatId -> ChatWorker
 // ─── 回合流式卡片（自建实体：折叠步骤面板 + 流式正文 + 耗时脚注）──────────
 const STREAM_ELEMENT_ID = 'stream_md';
 
-export function buildTurnCard({ steps = [], body = '', footer = '', streaming = true, done = false }) {
-  const elements = [];
-  if (steps.length) {
-    elements.push({
-      tag: 'collapsible_panel',
-      expanded: false,
-      header: {
-        title: { tag: 'markdown', content: `查看 ${steps.length} 个步骤` },
-        icon_position: 'right',
-        vertical_align: 'center',
-      },
-      vertical_spacing: 'small',
-      elements: [{ tag: 'markdown', content: steps.slice(-30).map(s => `> ${s}`).join('\n') }],
-    });
-  }
-  elements.push({ tag: 'markdown', element_id: STREAM_ELEMENT_ID, content: body || '💭 思考中…' });
+export function buildTurnCard({ body = '', footer = '', streaming = true, done = false }) {
+  const elements = [{ tag: 'markdown', element_id: STREAM_ELEMENT_ID, content: body || '💭 思考中…' }];
   if (footer) elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: footer }] });
   return {
     schema: '2.0',
@@ -639,9 +625,7 @@ class ChatWorker {
     this.lastAsker = '';
     this.turnCard = null;
     this.cardStart = null;
-    this.steps = [];
-    this.stepsRefreshAt = 0;
-    this.stepsTimer = null;
+    this.liveBuf = '';   // 工作中展示流（文字 + 工具活动行），定稿时被 turnBuf 替换
     this.turnDone = null;
     this.lastPatchAt = 0;
     this.patchTimer = null;
@@ -770,8 +754,7 @@ class ChatWorker {
     this.lastAsker = openId;
     this.turnCard = null;
     this.cardStart = null;
-    this.steps = [];
-    this.stepsRefreshAt = 0;
+    this.liveBuf = '';
     this.streamBroken = false;
     this.turnBuf = '';
     this.sawToolSinceText = false;   // 工具事件后又来了新叙述段 → 段间补 \n\n
@@ -838,7 +821,7 @@ class ChatWorker {
       const out = this.turnBuf.trim();
       const noOut = `✅ 回合结束（${res?.stopReason ?? 'end_turn'}，无文本输出）`;
       const dur = ((Date.now() - this.turnStartAt) / 1000).toFixed(1);
-      console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字 steps=${this.steps.length}`);
+      console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字`);
       const roster = state.roster?.[this.chatId] ?? {};
       if (this.turnCard && !this.streamBroken) {
         // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态（面板+正文+耗时脚注）
@@ -846,11 +829,14 @@ class ChatWorker {
           await this.turnCard.close((out || noOut).replace(/\s+/g, ' ').trim().slice(0, 40));
           return this.turnCard.update(
             buildTurnCard({
-              steps: this.steps, body: out || noOut,
+              body: out || noOut,
               footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
             }),
           );
-        })().then(() => true).catch(() => false);
+        })().then(() => true).catch((e) => {
+          console.error('[card final fail]', e?.response?.data?.msg || e?.message || e);
+          return false;
+        });
         this.turnDone.resolve();
         if (okFinal) {
           // 卡片 @ 不了人 → 仅当有对象时补发一条轻文本：提问人 + 正文里 @ 到的群成员
@@ -881,7 +867,7 @@ class ChatWorker {
       if (this.turnCard && !this.streamBroken) {
         const ok = await (async () => {
           await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40));
-          return this.turnCard.update(buildTurnCard({ steps: this.steps, body: errText, streaming: false, done: true }));
+          return this.turnCard.update(buildTurnCard({ body: errText, streaming: false, done: true }));
         })().then(() => true).catch(() => false);
         if (ok) this.turnDone.resolve();
         else await sendText(this.chatId, errText);
@@ -901,7 +887,7 @@ class ChatWorker {
     if (this.turnCard || this.streamBroken) return;
     const tc = new TurnCard(this.chatId);
     this.turnCard = tc;
-    this.cardStart = tc.start(buildTurnCard({ steps: this.steps, body: this.turnBuf }))
+    this.cardStart = tc.start(buildTurnCard({ body: this.liveBuf }))
       .then(() => { this.lastPatchAt = Date.now(); })
       .catch((e) => {
         if (this.turnCard === tc) this.turnCard = null;
@@ -917,7 +903,7 @@ class ChatWorker {
     await this.cardStart;
     if (!this.turnCard || this.streamBroken) return;
     try {
-      await this.turnCard.streamText(this.turnBuf || '💭 思考中…');
+      await this.turnCard.streamText(this.liveBuf || '💭 思考中…');
       this.lastPatchAt = Date.now();
     } catch (e) {
       this.streamBroken = true;
@@ -927,8 +913,8 @@ class ChatWorker {
 
   /** 节流回填正文 */
   scheduleStreamPatch() {
-    if (this.streamBroken || !this.turnBuf) return;
-    if (this.turnBuf.length > 28000) {   // 超限飞书会拒 → 转文本降级
+    if (this.streamBroken || !this.liveBuf) return;
+    if (this.liveBuf.length > 28000) {   // 超限飞书会拒 → 转文本降级
       this.streamBroken = true;
       console.error('[stream] 正文超限 → 降级为文本消息');
       return;
@@ -938,35 +924,9 @@ class ChatWorker {
     else if (!this.patchTimer) this.patchTimer = setTimeout(() => { this.patchTimer = null; this.pushBody(); }, wait);
   }
 
-  /** 节流刷新步骤面板（整卡 PUT，独立于正文回填的节流） */
-  scheduleStepsRefresh() {
-    if (this.streamBroken || !this.turnCard) return;   // 卡片未建 → 建卡时自然带上步骤
-    const doRefresh = async () => {
-      this.stepsRefreshAt = Date.now();
-      if (!this.turnCard || this.streamBroken) return;
-      try {
-        await this.turnCard.update(buildTurnCard({ steps: this.steps, body: this.turnBuf }));
-        this.lastPatchAt = Date.now();
-      } catch (e) {
-        this.streamBroken = true;
-        console.error('[stream fail]', e?.message || e);
-      }
-    };
-    const wait = 1500 - (Date.now() - this.stepsRefreshAt);
-    if (wait <= 0) doRefresh();
-    else if (!this.stepsTimer) this.stepsTimer = setTimeout(() => { this.stepsTimer = null; doRefresh(); }, wait);
-  }
-
-  addStep(t) {
-    if (this.steps.length < 60) this.steps.push(t);
-    this.scheduleStepsRefresh();
-  }
-
   stopStreamPump() {
     clearTimeout(this.patchTimer);
     this.patchTimer = null;
-    clearTimeout(this.stepsTimer);
-    this.stepsTimer = null;
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
   }
@@ -981,7 +941,8 @@ class ChatWorker {
           if (this.turnBuf && this.sawToolSinceText) this.turnBuf += '\n\n';   // 多段叙述防粘连
           this.sawToolSinceText = false;
           this.turnBuf += u.content.text;
-          this.scheduleStreamPatch();   // 元素超限时 channel 自动换新卡片续写
+          this.liveBuf += u.content.text;
+          this.scheduleStreamPatch();
         }
         break;
       case 'tool_call': {
@@ -990,21 +951,23 @@ class ChatWorker {
         console.log(`[tool] ${title}`);
         if (this.toolEvents < MAX_TOOL_EVENTS_PER_TURN) {
           this.toolEvents++;
-          this.addStep(`🔧 ${title}`);   // 进卡片的折叠步骤面板
+          // 工作态实时活动流：引用行展示工具调用；定稿时整卡会被纯 turnBuf 替换
+          if (this.liveBuf.length < 26000) this.liveBuf += `\n\n> 🔧 ${title}\n\n`;
+          this.scheduleStreamPatch();
         }
         if (SHOW_TOOL_PROGRESS && this.streamBroken) sendText(this.chatId, `🔧 ${title}`).catch(() => {});
         break;
       }
       case 'tool_call_update':
         this.sawToolSinceText = true;
-        if (u.status === 'failed' && this.steps.length) {
-          this.steps[this.steps.length - 1] += ' ❌';
-          this.scheduleStepsRefresh();
+        if (u.status === 'failed' && this.liveBuf.length < 26000) {
+          this.liveBuf += '\n> ❌ 工具调用失败\n\n';
+          this.scheduleStreamPatch();
         }
         break;
       case 'plan': {
         this.sawToolSinceText = true;
-        if (!SHOW_TOOL_PROGRESS || !this.streamBroken) break;   // 卡片正常时计划不进文本消息，避免刷屏
+        if (!SHOW_TOOL_PROGRESS) break;
         const now = Date.now();
         if (now - this.lastPlanAt < PLAN_THROTTLE_MS) break;
         this.lastPlanAt = now;
@@ -1395,18 +1358,15 @@ function runSelfTest() {
   ok('settled card: marks chosen', settled.body.elements.some(el => el.text?.content?.includes('←')));
 
   // 回合流式卡片：步骤面板 + 流式正文 + 定稿
-  const tc1 = buildTurnCard({ steps: ['🔧 pwd', '🔧 npm test ❌'], body: '答案**加粗**' });
-  ok('turncard: panel first with steps', tc1.body.elements[0].tag === 'collapsible_panel'
-    && tc1.body.elements[0].header.title.content.includes('2 个步骤'));
-  ok('turncard: stream element id stable', tc1.body.elements[1].element_id === 'stream_md'
-    && tc1.body.elements[1].content.includes('加粗'));
+  const tc1 = buildTurnCard({ body: '答案**加粗**\n\n> 🔧 npm test\n\n继续说明' });
+  ok('turncard: single stream element', tc1.body.elements.length === 1
+    && tc1.body.elements[0].element_id === 'stream_md' && tc1.body.elements[0].content.includes('加粗'));
   ok('turncard: streaming on while working', tc1.config.streaming_mode === true && tc1.header.title.content.includes('工作中'));
   const tc2 = buildTurnCard({ body: 'x', footer: '⏱ 本次回复耗时 3.2s', streaming: false, done: true });
-  ok('turncard: no panel without steps', !tc2.body.elements.some(e => e.tag === 'collapsible_panel'));
   ok('turncard: finalized closes stream', tc2.config.streaming_mode === false
     && tc2.header.title.content.includes('完成') && tc2.body.elements.some(e => e.tag === 'note'));
-  const tc3 = buildTurnCard({ steps: Array.from({ length: 40 }, (_, i) => `s${i}`), body: '' });
-  ok('turncard: steps capped at 30 shown', tc3.body.elements[0].elements[0].content.split('\n').length === 30);
+  const tc3 = buildTurnCard({});
+  ok('turncard: empty body shows thinking', tc3.body.elements[0].content.includes('思考中'));
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
