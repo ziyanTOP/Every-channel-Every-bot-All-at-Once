@@ -601,7 +601,8 @@ const STREAM_ELEMENT_ID = 'stream_md';
 
 export function buildTurnCard({ body = '', footer = '', streaming = false, done = false, title = '' }) {
   const elements = [{ tag: 'markdown', element_id: STREAM_ELEMENT_ID, content: body || '💭 思考中…' }];
-  if (footer) elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: footer }] });
+  // 页脚用 markdown 元素：schema V2 已移除 note 标签（带 note 的卡直接 400，code=230099）
+  if (footer) elements.push({ tag: 'hr' }, { tag: 'markdown', content: `<font color='grey'>${footer}</font>` });
   const head = title ? `${done ? '✅' : '💭'} ${title}` : (done ? '✅ 回复完成' : '💭 工作中...');
   return {
     schema: '2.0',
@@ -1466,8 +1467,11 @@ function runSelfTest() {
   ok('turncard: non-streaming entity, header = question preview', tc1.config.streaming_mode === false
     && tc1.header.title.content === '💭 帮我修一下漏斗');
   const tc2 = buildTurnCard({ body: 'x', footer: '⏱ 本次回复耗时 3.2s', done: true });
-  ok('turncard: finalized done header + footer', tc2.config.streaming_mode === false
-    && tc2.header.title.content.includes('完成') && tc2.body.elements.some(e => e.tag === 'note'));
+  ok('turncard: finalized done header + markdown footer (no note tag)', tc2.config.streaming_mode === false
+    && tc2.header.title.content.includes('完成')
+    && tc2.body.elements.some(e => e.tag === 'hr')
+    && tc2.body.elements.some(e => e.tag === 'markdown' && e.content.includes('耗时'))
+    && !tc2.body.elements.some(e => e.tag === 'note'));
   const tc3 = buildTurnCard({});
   ok('turncard: empty body shows thinking', tc3.body.elements[0].content.includes('思考中'));
   const tc4 = buildTurnCard({ body: 'x', title: '补充指标口径说明', done: true });
