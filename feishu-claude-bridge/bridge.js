@@ -90,8 +90,9 @@ const CARD_PERMISSIONS = (process.env.CARD_PERMISSIONS ?? 'true') !== 'false';
 // 设为 true 才允许未绑定时自动接入项目最近的已有会话
 const AUTO_ATTACH_LATEST = (process.env.AUTO_ATTACH_LATEST ?? 'false') !== 'false';
 
-// 流式输出：生成中用交互卡片承载，按节流 patch 全文（飞书仅支持更新卡片消息）
-const STREAM_THROTTLE_MS = parseInt(process.env.STREAM_THROTTLE_MS || '1200', 10);
+// 流式输出：生成中用交互卡片承载，按节流 patch 全文（飞书仅支持更新卡片消息；
+// 单条消息更新有频控 code=230020，节流需 ≥2s）
+const STREAM_THROTTLE_MS = parseInt(process.env.STREAM_THROTTLE_MS || '2000', 10);
 
 // 默认 bypass：会话建立后切到 bypassPermissions，不再弹审批（root 运行需 IS_SANDBOX=1）
 const BYPASS_PERMISSIONS = (process.env.BYPASS_PERMISSIONS ?? 'true') !== 'false';
@@ -238,15 +239,21 @@ export function liveDisplay(s) {
   return t.trim() ? t : '💭 思考中…';
 }
 
-/** 回合展示段 → 卡片正文 markdown：文字段原样，工具段引用行带 ⏳/✅/❌ 状态 */
+/** 剥离正文里所有「#T 标题」行（约定行可能出现在段中间：工具间叙述后紧跟最终答复） */
+export function stripTLines(text) {
+  return String(text || '').replace(/^[ \t]*#T[^\n]*\n+/gm, '');
+}
+
+/** 回合展示段 → 卡片正文 markdown：文字段剥 #T 行，工具段引用行带 ⏳/✅/❌ 状态 */
 export function renderSegments(segs) {
   const parts = [];
   for (const s of segs ?? []) {
     if (s.type === 'tool') {
       const mark = s.status === 'failed' ? '❌' : s.status === 'completed' ? '✅' : '⏳';
       parts.push(`> ${mark} 🔧 #${s.n} ${s.title}`);
-    } else if (String(s.text || '').trim()) {
-      parts.push(s.text);
+    } else {
+      const t = stripTLines(s.text);
+      if (t.trim()) parts.push(t);
     }
   }
   return parts.join('\n\n');
@@ -256,9 +263,10 @@ export function renderSegments(segs) {
 export function classifyTool(title) {
   const t = String(title).toLowerCase();
   if (/(delete|remove|rm\s)/.test(t)) return 'del';
-  if (/(command|shell|bash|exec|run\s|terminal)/.test(t)) return 'cmd';
+  if (/(command|shell|bash|exec|run\s|terminal|git |npm )/.test(t)) return 'cmd';
   if (/(write|create)/.test(t)) return 'write';
   if (/(edit|update|replace|patch)/.test(t)) return 'edit';
+  if (/(read|list|cat |ls |glob|search|fetch|view|grep)/.test(t)) return 'read';
   return 'other';
 }
 
@@ -267,6 +275,7 @@ export function statsLine(s) {
   if (!s.tools) return '';
   const bits = [`${s.tools} 次工具调用`];
   if (s.cmd) bits.push(`${s.cmd} 命令`);
+  if (s.read) bits.push(`${s.read} 读取`);
   if (s.write) bits.push(`${s.write} 写文件`);
   if (s.edit) bits.push(`${s.edit} 改文件`);
   if (s.del) bits.push(`${s.del} 删文件`);
@@ -783,12 +792,14 @@ class ChatWorker {
     this.segs = [];        // 卡片展示段：文字段 + 工具段（tool_call_update 原地改状态）
     this.usedTool = false;
     this.finalSegStart = 0;  // 最后一次工具调用之后的文字 = 最终答复段
-    this.stats = { tools: 0, cmd: 0, write: 0, edit: 0, del: 0, other: 0 };
+    this.stats = { tools: 0, cmd: 0, read: 0, write: 0, edit: 0, del: 0, other: 0 };
     this.headPending = true;   // 段首 #T 标题过滤状态（每次 tool_call 后重置）
     this.headBuf = '';
     // 卡片标题：工作态=提问预览，定稿换成 agent 的 #T 总结（非流式实体 header 可改）
     this.qPreview = String(text).replace(/\s+/g, ' ').trim().slice(0, 30) || 'Claude 回复';
     this.pushFrozen = false;   // 展示缓冲超限：停发流式回填，卡片仍可整卡定稿
+    this.pushing = false;      // 防并发 patch（限流 230020 根因之一）
+    this.rateLimitFails = 0;   // 连续限流计数，超限才停回填
     this.streamBroken = false;
     this.turnBuf = '';
     this.sawToolSinceText = false;   // 工具事件后又来了新叙述段 → 段间补 \n\n
@@ -860,7 +871,8 @@ class ChatWorker {
       const dur = ((Date.now() - this.turnStartAt) / 1000).toFixed(1);
       console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字 final=${finalSeg.length}字 tools=${this.stats.tools}`);
       const roster = state.roster?.[this.chatId] ?? {};
-      const { title: agentTitle, body: segBody } = extractTitle(finalSeg);
+      const { title: agentTitle, body: segBodyRaw } = extractTitle(finalSeg);
+      const segBody = stripTLines(segBodyRaw);   // 剥掉段中间漏网的 #T 行
       const stats = statsLine(this.stats);
       const cleanOut = stats ? `${stats}\n\n${segBody}`.trim() : segBody;
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 30);
@@ -945,7 +957,7 @@ class ChatWorker {
           return existing.messageId;
         } catch (e) {
           console.error(`[card] 定稿 patch 失败(${i + 1}/2):`, errInfo(e));
-          await new Promise(r => setTimeout(r, 800));
+          await new Promise(r => setTimeout(r, 2500));   // 限流(230020)需拉开间隔
         }
       }
     }
@@ -975,21 +987,37 @@ class ChatWorker {
       });
   }
 
-  /** 增量刷新卡片（整卡 PUT）。失败仅停回填，不影响定稿 */
+  /** 增量刷新卡片。230020 限流 → 退避重试不中断；其他失败才停回填 */
   async pushBody() {
-    if (this.streamBroken || this.pushFrozen) return;
+    if (this.streamBroken || this.pushFrozen || this.pushing) return;
+    this.pushing = true;
+    this.lastPatchAt = Date.now();   // 乐观计时：并发 chunk 期间不会重复触发（限流根因）
     if (!this.turnCard) this.ensureCard();
     await this.cardStart;
-    if (!this.turnCard || this.streamBroken || this.pushFrozen) return;
     try {
+      if (!this.turnCard || this.streamBroken || this.pushFrozen) return;
       await this.turnCard.update(buildTurnCard({
         body: this.displayBody(), title: this.qPreview,
         footer: this.stats.tools ? `⏳ 已调用 ${this.stats.tools} 次工具` : '⏳ 正在生成…',
       }));
-      this.lastPatchAt = Date.now();
+      this.rateLimitFails = 0;
     } catch (e) {
-      this.streamBroken = true;
-      console.error('[card] 增量刷新失败(停回填,定稿仍走整卡PUT):', errInfo(e));
+      const info = errInfo(e);
+      if (info.includes('230020')) {   // Update the single messages too frequently
+        this.rateLimitFails++;
+        if (this.rateLimitFails >= 8) {
+          this.streamBroken = true;
+          console.error('[card] 连续限流 8 次 → 停回填，定稿一次性上卡');
+        } else {
+          this.lastPatchAt = Date.now() + 3000;   // scheduleStreamPatch 据此退避
+          console.warn('[card] 触发限流(230020) → 退避 3s 后继续');
+        }
+      } else {
+        this.streamBroken = true;
+        console.error('[card] 增量刷新失败(停回填，定稿走 patch/新卡):', info);
+      }
+    } finally {
+      this.pushing = false;
     }
   }
 
@@ -1501,10 +1529,16 @@ function runSelfTest() {
     && errInfo(new Error('boom')) === 'boom');
   ok('classifyTool: buckets', classifyTool('Run command: npm test') === 'cmd'
     && classifyTool('Terminal') === 'cmd'
+    && classifyTool('`git diff --stat prod main`') === 'cmd'
     && classifyTool('Write to file: a.ts') === 'write' && classifyTool('Edit file: b.ts') === 'edit'
-    && classifyTool('Delete file: c.ts') === 'del' && classifyTool('Read from file: d.ts') === 'other');
+    && classifyTool('Delete file: c.ts') === 'del' && classifyTool('Read File') === 'read'
+    && classifyTool('Grep: TODO') === 'read' && classifyTool('Web Search') === 'read'
+    && classifyTool('Mystery Tool') === 'other');
   ok('statsLine: only non-zero buckets', statsLine({ tools: 0 }) === ''
-    && statsLine({ tools: 12, cmd: 8, write: 2, edit: 0, del: 1, other: 0 }) === '🔨 本次 12 次工具调用 · 8 命令 · 2 写文件 · 1 删文件');
+    && statsLine({ tools: 12, cmd: 8, read: 3, write: 2, edit: 0, del: 1, other: 0 }) === '🔨 本次 12 次工具调用 · 8 命令 · 3 读取 · 2 写文件 · 1 删文件');
+  ok('stripTLines: removes #T lines anywhere', stripTLines('先看代码\n#T 本次任务概括\n\n正文') === '先看代码\n正文'
+    && stripTLines('普通回复') === '普通回复'
+    && renderSegments([{ type: 'text', text: '叙述\n#T 漏网标题\n答复' }]) === '叙述\n答复');
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
