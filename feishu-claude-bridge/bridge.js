@@ -225,6 +225,19 @@ export function atPrefix(openId) {
   return openId ? `<at user_id="${openId}"></at>\n` : '';
 }
 
+/** 提取正文首行的「#T 标题」约定（agent 按桥接规则生成），返回干净标题与剥离后的正文 */
+export function extractTitle(text) {
+  const m = String(text || '').match(/^\s*#T\s*(.+?)\s*\n/);
+  if (!m) return { title: '', body: String(text || '') };
+  return { title: m[1].trim().slice(0, 30), body: String(text).replace(/^\s*#T.*\n+/, '') };
+}
+
+/** 流式展示时隐藏尚未成型的 #T 行 */
+export function liveDisplay(s) {
+  const t = String(s || '').replace(/^\s*#T.*(\n|$)/, '');
+  return t.trim() ? t : '💭 思考中…';
+}
+
 /** 正文里的 @人名 候选（排除 email/版本号等前面粘连单词的情况） */
 export function findMentionNames(text) {
   const out = [];
@@ -539,18 +552,19 @@ const workers = new Map(); // chatId -> ChatWorker
 // ─── 回合流式卡片（自建实体：折叠步骤面板 + 流式正文 + 耗时脚注）──────────
 const STREAM_ELEMENT_ID = 'stream_md';
 
-export function buildTurnCard({ body = '', footer = '', streaming = true, done = false }) {
+export function buildTurnCard({ body = '', footer = '', streaming = true, done = false, title = '' }) {
   const elements = [{ tag: 'markdown', element_id: STREAM_ELEMENT_ID, content: body || '💭 思考中…' }];
   if (footer) elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: footer }] });
+  const head = title ? `${done ? '✅' : '💭'} ${title}` : (done ? '✅ 回复完成' : '💭 工作中...');
   return {
     schema: '2.0',
     config: {
       streaming_mode: streaming,
       update_multi: true,
-      summary: { content: (body || '思考中').replace(/\s+/g, ' ').trim().slice(0, 40) },
+      summary: { content: (title || body || '思考中').replace(/\s+/g, ' ').trim().slice(0, 40) },
     },
     header: {
-      title: { tag: 'plain_text', content: done ? '✅ 回复完成' : '💭 工作中...' },
+      title: { tag: 'plain_text', content: head },
       template: done ? 'blue' : 'turquoise',
     },
     body: { elements },
@@ -763,7 +777,8 @@ class ChatWorker {
     const eyeId = await addReaction(messageId, REACTION_RECEIVED);
     // 护栏：防止 Claude 用 Bash 直接调飞书 API 跨会话发消息（历史指令会被误执行）
     const rule = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
-      + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n';
+      + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
+      + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，将显示为卡片标题），然后空一行再写正文。\n';
     const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
@@ -823,13 +838,16 @@ class ChatWorker {
       const dur = ((Date.now() - this.turnStartAt) / 1000).toFixed(1);
       console.log(`[turn] ✔ chat=${this.chatId} stop=${res?.stopReason ?? '-'} ${dur}s out=${out.length}字`);
       const roster = state.roster?.[this.chatId] ?? {};
+      const { title: agentTitle, body: cleanOut } = extractTitle(out);
+      const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 15);
+      const noOutClean = noOut;
       if (this.turnCard && !this.streamBroken) {
-        // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态（面板+正文+耗时脚注）
+        // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态（标题+正文+耗时脚注）
         const okFinal = await (async () => {
-          await this.turnCard.close((out || noOut).replace(/\s+/g, ' ').trim().slice(0, 40));
+          await this.turnCard.close(cardTitle || cleanOut.replace(/\s+/g, ' ').trim().slice(0, 40));
           return this.turnCard.update(
             buildTurnCard({
-              body: out || noOut,
+              body: cleanOut.trim() || noOutClean, title: cardTitle,
               footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
             }),
           );
@@ -839,16 +857,30 @@ class ChatWorker {
         });
         this.turnDone.resolve();
         if (okFinal) {
-          // 卡片 @ 不了人 → 仅当有对象时补发一条轻文本：提问人 + 正文里 @ 到的群成员
-          if (isGroup && AT_ASKER && out) {
+          // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人 + 正文里 @ 到的群成员
+          if (isGroup && AT_ASKER && cleanOut) {
             const parts = [];
             if (this.askerAt) parts.push(this.askerAt.trim());
-            for (const n of findMentionNames(out)) {
+            for (const n of findMentionNames(cleanOut)) {
               if (roster[n] && n !== this.askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
             }
             if (parts.length) {
-              console.log(`[at] 补发提醒: ${parts.length} 人`);
-              sendText(this.chatId, `${parts.join(' ')} 回复已完成，见上方卡片`).catch(() => {});
+              console.log(`[at] 话题回复提醒: ${parts.length} 人`);
+              const atText = `${parts.join(' ')} 回复已完成，见上方卡片`;
+              const replyTo = this.turnCard.messageId
+                ? client.im.v1.message.reply({
+                    path: { message_id: this.turnCard.messageId },
+                    data: {
+                      msg_type: 'text',
+                      content: JSON.stringify({ text: atText }),
+                      reply_in_thread: true,
+                    },
+                  })
+                : Promise.reject(new Error('no card message_id'));
+              replyTo.catch((e) => {
+                console.error('[thread reply fail]', e?.response?.data?.msg || e?.message || e);
+                sendText(this.chatId, atText).catch(() => {});   // 话题失败退回普通消息
+              });
             }
           }
           return;
@@ -856,7 +888,7 @@ class ChatWorker {
         // 长任务卡片实体过期等 → 定稿失败必须降级，不能让文本永远停在旧内容
         console.error('[stream] 定稿回填失败 → 降级为文本消息发送');
       }
-      const finalText = inlineMentions(this.askerAt + (out || noOut), roster);
+      const finalText = inlineMentions(this.askerAt + (cleanOut.trim() || noOutClean), roster);
       await sendChunks(this.chatId, finalText);
     } catch (e) {
       this.stopStreamPump();
@@ -887,7 +919,7 @@ class ChatWorker {
     if (this.turnCard || this.streamBroken) return;
     const tc = new TurnCard(this.chatId);
     this.turnCard = tc;
-    this.cardStart = tc.start(buildTurnCard({ body: this.liveBuf }))
+    this.cardStart = tc.start(buildTurnCard({ body: liveDisplay(this.liveBuf) }))
       .then(() => { this.lastPatchAt = Date.now(); })
       .catch((e) => {
         if (this.turnCard === tc) this.turnCard = null;
@@ -903,7 +935,7 @@ class ChatWorker {
     await this.cardStart;
     if (!this.turnCard || this.streamBroken) return;
     try {
-      await this.turnCard.streamText(this.liveBuf || '💭 思考中…');
+      await this.turnCard.streamText(liveDisplay(this.liveBuf));
       this.lastPatchAt = Date.now();
     } catch (e) {
       this.streamBroken = true;
@@ -1367,6 +1399,18 @@ function runSelfTest() {
     && tc2.header.title.content.includes('完成') && tc2.body.elements.some(e => e.tag === 'note'));
   const tc3 = buildTurnCard({});
   ok('turncard: empty body shows thinking', tc3.body.elements[0].content.includes('思考中'));
+  const tc4 = buildTurnCard({ body: 'x', title: '补充指标口径说明', done: true, streaming: false });
+  ok('turncard: agent title in header', tc4.header.title.content === '✅ 补充指标口径说明'
+    && tc4.config.summary.content.includes('补充指标口径'));
+  const et1 = extractTitle('#T 修复漏斗激活配置\n\n正文第一行\n第二段');
+  ok('extractTitle: parses and strips', et1.title === '修复漏斗激活配置' && et1.body === '正文第一行\n第二段');
+  const et2 = extractTitle('没有标题行的普通回复');
+  ok('extractTitle: absent → empty title', et2.title === '' && et2.body === '没有标题行的普通回复');
+  const et3 = extractTitle('#T 这个标题超过了三十个字符的限制所以应该被截断处理所以需要更长的文本内容才能触发截断逻辑验证\n正文');
+  ok('extractTitle: long title capped at 30', et3.title.length === 30);
+  ok('liveDisplay: hides partial #T line', liveDisplay('#T 正在生成') === '💭 思考中…'
+    && liveDisplay('#T 标题\n正文开始').trim() === '正文开始'
+    && liveDisplay('普通正文').trim() === '普通正文');
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
