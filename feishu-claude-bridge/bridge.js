@@ -244,11 +244,21 @@ export function stripTLines(text) {
   return String(text || '').replace(/^[ \t]*#T[^\n]*\n+/gm, '');
 }
 
-/** 回合展示段 → 卡片正文 markdown：文字段剥 #T 行，工具段引用行带 ⏳/✅/❌ 状态 */
-export function renderSegments(segs) {
+/**
+ * 回合展示段 → 卡片正文 markdown：文字段剥 #T 行，工具段引用行带 ⏳/✅/❌ 状态。
+ * 长任务防护：只保留最近 maxTools 条工具行，更早的折叠为一行计数
+ * （页脚"已调用 N 次工具"始终显示全量；定稿卡不含工具行，不受此限）。
+ */
+export function renderSegments(segs, { maxTools = 12 } = {}) {
+  const list = segs ?? [];
+  const toolTotal = list.reduce((n, s) => n + (s.type === 'tool' ? 1 : 0), 0);
+  const hidden = Math.max(0, toolTotal - maxTools);
   const parts = [];
-  for (const s of segs ?? []) {
+  if (hidden > 0) parts.push(`> ⋯ 前 ${hidden} 次工具调用已折叠`);
+  let seen = 0;
+  for (const s of list) {
     if (s.type === 'tool') {
+      if (++seen <= hidden) continue;
       const mark = s.status === 'failed' ? '❌' : s.status === 'completed' ? '✅' : '⏳';
       parts.push(`> ${mark} 🔧 #${s.n} ${s.title}`);
     } else {
@@ -1522,6 +1532,12 @@ function runSelfTest() {
     && rs.includes('> ❌ 🔧 #2 Run command') && rs.includes('> ⏳ 🔧 #3 Edit file'));
   ok('renderSegments: order kept, blank text dropped',
     rs.indexOf('先看代码') < rs.indexOf('#1') && rs.indexOf('#3') < rs.indexOf('最终答复') && !rs.includes('\n   \n'));
+  const many = [];
+  for (let i = 1; i <= 20; i++) many.push({ type: 'tool', n: i, title: `t${i}`, status: 'completed' });
+  const win = renderSegments(many);
+  ok('renderSegments: collapses tool lines beyond window', win.includes('前 8 次工具调用已折叠')
+    && !win.includes('#1 t1') && !win.includes('#8 t8') && win.includes('#9 t9') && win.includes('#20 t20')
+    && renderSegments(many, { maxTools: 100 }) === many.map(s => `> ✅ 🔧 #${s.n} ${s.title}`).join('\n\n'));
   const et1 = extractTitle('#T 修复漏斗激活配置\n\n正文第一行\n第二段');
   ok('extractTitle: parses and strips', et1.title === '修复漏斗激活配置' && et1.body === '正文第一行\n第二段');
   const et2 = extractTitle('没有标题行的普通回复');
