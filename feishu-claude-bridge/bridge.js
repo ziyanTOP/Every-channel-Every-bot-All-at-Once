@@ -591,11 +591,12 @@ function isDuplicate(messageId) {
 // ─── ACP worker：每个飞书会话一个 claude-code-acp 子进程 ──────────────
 const workers = new Map(); // chatId -> ChatWorker
 
-// ─── 回合卡片（自建非流式实体 + 节流整卡 PUT 增量刷新）─────────────────
-// 为什么不用 streaming_mode:true：飞书会把流式实体的 header 永久锁死
-// （streamText 建卡后整卡 PUT 静默忽略标题变更，settings 关流式后仍锁），
-// 导致标题永远停在 💭。非流式实体走标准 card.update，header/正文/页脚都能改，
-// 内容按 STREAM_THROTTLE_MS 节流刷新，观感仍是"持续更新"的流式卡片。
+// ─── 回合卡片（channel.send 发内联卡 + im.message.patch 节流整卡刷新）──
+// 为什么不用 cardkit 实体：实测 cardkit.v1.card.update 实体 PUT 静默无效
+// （定稿返回成功但卡片冻在建卡态），streaming_mode:true 实体 header 还被永久锁死。
+// 改走审批卡同款路径：channel.send({card}) 发卡 + channel.updateCard
+// （im.v1.message.patch 内联卡片 JSON）——该路径在生产环境实测可反复更新，
+// header/正文/页脚都能改，内容按 STREAM_THROTTLE_MS 节流刷新，观感仍是流式卡片。
 const STREAM_ELEMENT_ID = 'stream_md';
 
 export function buildTurnCard({ body = '', footer = '', streaming = false, done = false, title = '' }) {
@@ -618,33 +619,17 @@ export function buildTurnCard({ body = '', footer = '', streaming = false, done 
 }
 
 class TurnCard {
-  constructor(chatId) { this.chatId = chatId; this.cardId = ''; this.seq = 0; this.messageId = ''; }
+  constructor(chatId) { this.chatId = chatId; this.messageId = ''; }
   async start(cardJson) {
-    const r = await client.cardkit.v1.card.create({
-      data: { type: 'card_json', data: JSON.stringify(cardJson) },
-    });
-    this.cardId = r?.data?.card_id;
-    if (!this.cardId) throw new Error(r?.msg || 'cardkit create failed');
-    const s = await client.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: {
-        receive_id: this.chatId, msg_type: 'interactive',
-        content: JSON.stringify({ type: 'card', data: { card_id: this.cardId } }),
-      },
-    });
-    this.messageId = s?.data?.message_id || '';
-    console.log(`[card] 已创建 chat=${this.chatId} card_id=${this.cardId} msg=${this.messageId}`);
+    const r = await sendCard(this.chatId, cardJson);
+    const id = r?.messageId || r?.data?.message_id;   // channel.send 返回 SendResult
+    if (!id) throw new Error(r?.msg || 'send card failed');
+    this.messageId = id;
+    console.log(`[card] 已发送 chat=${this.chatId} msg=${this.messageId}`);
   }
-  /** 整卡更新（工作态增量刷新 + 定稿），sequence 全局单调递增 */
+  /** 整卡更新（工作态增量刷新 + 定稿）：im.message.patch 内联 JSON，审批卡同款路径 */
   update(cardJson) {
-    const seq = ++this.seq;
-    return client.cardkit.v1.card.update({
-      path: { card_id: this.cardId },
-      data: {
-        card: { type: 'card_json', data: JSON.stringify(cardJson) },
-        sequence: seq, uuid: `u_${this.cardId}_${seq}`,
-      },
-    });
+    return patchCard(this.messageId, cardJson);
   }
 }
 
