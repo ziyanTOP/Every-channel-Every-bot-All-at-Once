@@ -263,7 +263,7 @@ export function statsLine(s) {
 /** 飞书 SDK 报错提取 code/msg，日志用 */
 export function errInfo(e) {
   const d = e?.response?.data;
-  return d ? `code=${d.code} msg=${d.msg}` : String(e?.message || e).slice(0, 200);
+  return d ? `code=${d.code} msg=${d.msg}` : String(e?.message || e).slice(0, 500);
 }
 
 /** 正文里的 @人名 候选（排除 email/版本号等前面粘连单词的情况） */
@@ -801,7 +801,7 @@ class ChatWorker {
     this.turnActive = true;
     this.turnStartAt = Date.now();
     this.askerName = senderName;
-    console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup}`);
+    console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup} 内容="${text.replace(/\s+/g, ' ').slice(0, 100)}"`);
     // 回复自动 @ 提问人（群聊+单聊都提醒；<at> 留空文案时飞书自动渲染姓名）
     this.askerAt = AT_ASKER ? atPrefix(openId) : '';
 
@@ -953,7 +953,7 @@ class ChatWorker {
     } catch (e) {
       this.stopStreamPump();
       this.cancel();   // 超时/异常都通知适配器中断，防 Claude 侧继续空转
-      console.error(`[turn] ✖ chat=${this.chatId} ${((Date.now() - this.turnStartAt) / 1000).toFixed(1)}s err=${String(e?.message || e).slice(0, 160)}`);
+      console.error(`[turn] ✖ chat=${this.chatId} ${((Date.now() - this.turnStartAt) / 1000).toFixed(1)}s err=${String(e?.message || e).slice(0, 500)}`);
       await removeReaction(messageId, eyeId);
       const errText = `⚠️ 回合失败: ${String(e?.message || e).slice(0, 300)}`;
       if (this.turnCard) {
@@ -1055,10 +1055,11 @@ class ChatWorker {
       }
       case 'tool_call': {
         this.sawToolSinceText = true;
-        const title = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ').slice(0, 120);
+        const full = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ');
+        const title = full.slice(0, 120);          // 卡片单行展示用，保持短
         this.stats.tools++;
         this.stats[classifyTool(title)]++;
-        console.log(`[tool] #${this.stats.tools} ${title}`);
+        console.log(`[tool] #${this.stats.tools} ${full.slice(0, 500)}`);   // 日志放宽到 500 字
         this.usedTool = true;
         this.finalSegStart = this.turnBuf.length;   // 此后的文字才是最终答复候选段
         this.liveLine = `⏳ ${title}`;              // 单行状态：始终只显示最新动作
