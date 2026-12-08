@@ -262,7 +262,7 @@ export function renderSegments(segs, { maxTools = 12 } = {}) {
       const mark = s.status === 'failed' ? '❌' : s.status === 'completed' ? '✅' : '⏳';
       parts.push(`> ${mark} 🔧 #${s.n} ${s.title}`);
     } else {
-      const t = stripTLines(s.text);
+      const t = stripAtNames(stripTLines(s.text));
       if (t.trim()) parts.push(t);
     }
   }
@@ -309,6 +309,13 @@ export function findMentionNames(text) {
     out.push(m[1]);
   }
   return [...new Set(out)];
+}
+
+/** 卡片正文剥离 @人名：卡片渲染不了 at（只是灰字），真 @ 由卡片话题回复统一送达，避免双份 */
+export function stripAtNames(text) {
+  return String(text || '')
+    .replace(/(?<![\w.@])@[\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_·]{1,23}[ \t]*/gu, '')
+    .replace(/[ \t]+$/gm, '');
 }
 
 /** 把正文中能在花名册里匹配到的 @人名 替换成真实 <at> 标签（仅文本消息可用；卡片渲染不了） */
@@ -893,7 +900,7 @@ class ChatWorker {
       const noOutClean = noOut;
       // 定稿必须落在卡片上：patch 原卡（重试一次）→ 失败发新卡 → 全失败才文本兜底。
       // header 已可正常更新，正文不再重复 ✅ 标题行。
-      const doneBody = [stats, (segBody.trim() || noOutClean)].filter(Boolean).join('\n\n');
+      const doneBody = [stats, (stripAtNames(segBody).trim() || noOutClean)].filter(Boolean).join('\n\n');
       const finalCard = buildTurnCard({
         body: doneBody, title: cardTitle,
         footer: `⏱ 本次回复耗时 ${dur}s`, done: true,
@@ -1563,6 +1570,10 @@ function runSelfTest() {
   ok('stripTLines: removes #T lines anywhere', stripTLines('先看代码\n#T 本次任务概括\n\n正文') === '先看代码\n正文'
     && stripTLines('普通回复') === '普通回复'
     && renderSegments([{ type: 'text', text: '叙述\n#T 漏网标题\n答复' }]) === '叙述\n答复');
+  ok('stripAtNames: removes @names but keeps emails/versions',
+    stripAtNames('请 @李梓衍 @吴尚格 确认') === '请 确认'
+    && stripAtNames('联系 dev@corp.com 或 v2@3 都不动') === '联系 dev@corp.com 或 v2@3 都不动'
+    && renderSegments([{ type: 'text', text: '收尾 @张三 负责' }]) === '收尾 负责');
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
