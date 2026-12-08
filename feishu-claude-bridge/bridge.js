@@ -244,6 +244,8 @@ export function errInfo(e) {
   return d ? `code=${d.code} msg=${d.msg}` : String(e?.message || e).slice(0, 200);
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /** 正文里的 @人名 候选（排除 email/版本号等前面粘连单词的情况） */
 export function findMentionNames(text) {
   const out = [];
@@ -768,8 +770,8 @@ class ChatWorker {
     this.askerName = senderName;
     console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup}`);
     this.toolEvents = 0;
-    // 群聊回复自动 @ 提问人（<at> 留空文案时飞书自动渲染姓名）
-    this.askerAt = AT_ASKER && isGroup ? atPrefix(openId) : '';
+    // 回复自动 @ 提问人（群聊+单聊都提醒；<at> 留空文案时飞书自动渲染姓名）
+    this.askerAt = AT_ASKER ? atPrefix(openId) : '';
 
     // 👀 已收到（完成后换成 ✅）
     this.lastAsker = openId;
@@ -854,16 +856,18 @@ class ChatWorker {
       console.log(`[card] 定稿标题: ${cardTitle} (agent${agentTitle ? '给出' : '未给，用提问截断'})`);
       const noOutClean = noOut;
       if (this.turnCard) {
-        // 定稿：先 settings 关流式（去打字光标、允许改 header），再整卡写入终态。
-        // 注意与 streamBroken 解耦：流式回填被限流不影响整卡 PUT 定稿。
+        // 定稿：settings 关流式 → 等待服务端解锁生效 → 整卡 swap-in。
+        // 飞书流式期间 header 锁定（settings/update 存在传播竞态），双写一次确保标题换掉。
+        const finalCard = buildTurnCard({
+          body: cleanOut.trim() || noOutClean, title: cardTitle,
+          footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
+        });
         const okFinal = await (async () => {
           await this.turnCard.close(cardTitle || cleanOut.replace(/\s+/g, ' ').trim().slice(0, 40));
-          return this.turnCard.update(
-            buildTurnCard({
-              body: cleanOut.trim() || noOutClean, title: cardTitle,
-              footer: `⏱ 本次回复耗时 ${dur}s`, streaming: false, done: true,
-            }),
-          );
+          await sleep(800);
+          await this.turnCard.update(finalCard);
+          await sleep(800);
+          return this.turnCard.update(finalCard);
         })().then(() => true).catch((e) => {
           console.error('[card] 定稿失败:', errInfo(e));
           return false;
@@ -871,11 +875,11 @@ class ChatWorker {
         this.turnDone.resolve();
         if (okFinal) {
           console.log(`[card] 定稿成功 msg=${this.turnCard.messageId}`);
-          // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人 + 正文里 @ 到的群成员
-          if (isGroup && AT_ASKER && cleanOut) {
+          // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人（群聊还带上正文 @ 到的成员）
+          if (this.askerAt && cleanOut) {
             const parts = [];
             if (this.askerAt) parts.push(this.askerAt.trim());
-            for (const n of findMentionNames(cleanOut)) {
+            if (isGroup) for (const n of findMentionNames(cleanOut)) {
               if (roster[n] && n !== this.askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
             }
             if (parts.length) {
@@ -916,6 +920,7 @@ class ChatWorker {
       if (this.turnCard) {
         const ok = await (async () => {
           await this.turnCard.close(errText.replace(/\s+/g, ' ').slice(0, 40));
+          await sleep(800);
           return this.turnCard.update(buildTurnCard({ body: errText, streaming: false, done: true }));
         })().then(() => true).catch((er) => { console.error('[card] 失败态定稿失败:', errInfo(er)); return false; });
         if (ok) this.turnDone.resolve();
