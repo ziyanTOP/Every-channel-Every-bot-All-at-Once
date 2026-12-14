@@ -271,9 +271,10 @@ export function renderSegments(segs, { maxTools = 12 } = {}) {
 
 /** 工具标题分类 → 统计桶 */
 export function classifyTool(title) {
-  const t = String(title).toLowerCase();
+  const t = String(title).toLowerCase().trim();
   if (/(delete|remove|rm\s)/.test(t)) return 'del';
-  if (/(command|shell|bash|exec|run\s|terminal|git |npm )/.test(t)) return 'cmd';
+  if (t.startsWith('`')) return 'cmd';   // 适配器把 shell 命令原文用反引号包成标题
+  if (/(command|shell|bash|exec|run\s|terminal|git |npm |npx |cd |node |python|sleep |jcli |curl |docker |kubectl |pnpm |yarn |make |cargo )/.test(t)) return 'cmd';
   if (/(write|create)/.test(t)) return 'write';
   if (/(edit|update|replace|patch)/.test(t)) return 'edit';
   if (/(read|list|cat |ls |glob|search|fetch|view|grep)/.test(t)) return 'read';
@@ -1090,17 +1091,26 @@ class ChatWorker {
       }
       case 'tool_call': {
         this.sawToolSinceText = true;
-        const full = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ');
-        const title = full.slice(0, 120);          // 卡片单行展示用，保持短
+        this.usedTool = true;
+        this.finalSegStart = this.turnBuf.length;   // 此后的文字才是最终答复候选段
+        this.headPending = true;                    // 新段开头重新过滤 #T 行
+        this.headBuf = '';
+        const full = String(u.title || u.kind || 'tool call').replace(/\s+/g, ' ').trim();
+        // claude-code-acp 把一次 shell 执行拆成 Terminal + 反引号命令两条 tool_call → 合并成一行
+        const last = this.segs[this.segs.length - 1];
+        if (last && last.type === 'tool' && full.startsWith('`')
+          && /^(terminal|command|shell|bash)$/i.test(last.title)) {
+          last.title += ' ' + full;
+          last.status = 'running';   // 命令还没跑完，Terminal 事件先 completed 也不算结束
+          this.scheduleStreamPatch();
+          break;
+        }
+        const title = full;   // 不截断：卡片有工具行窗口 + 总长冻结兜底
         this.stats.tools++;
         const bucket = classifyTool(title);
         this.stats[bucket]++;
         if (bucket === 'other') this.stats.otherNames.push(title.slice(0, 24));   // 定稿统计点名
         console.log(`[tool] #${this.stats.tools} ${full.slice(0, 500)}`);   // 日志放宽到 500 字
-        this.usedTool = true;
-        this.finalSegStart = this.turnBuf.length;   // 此后的文字才是最终答复候选段
-        this.headPending = true;                    // 新段开头重新过滤 #T 行
-        this.headBuf = '';
         this.segs.push({ type: 'tool', n: this.stats.tools, title, status: 'running' });
         this.scheduleStreamPatch();
         if (SHOW_TOOL_PROGRESS && this.streamBroken) sendText(this.chatId, `🔧 ${title}`).catch(() => {});
@@ -1558,6 +1568,8 @@ function runSelfTest() {
   ok('classifyTool: buckets', classifyTool('Run command: npm test') === 'cmd'
     && classifyTool('Terminal') === 'cmd'
     && classifyTool('`git diff --stat prod main`') === 'cmd'
+    && classifyTool('`cd /Users/x && npx tsc --noEmit') === 'cmd'
+    && classifyTool('`sleep 150; jcli job history x') === 'cmd'
     && classifyTool('Write to file: a.ts') === 'write' && classifyTool('Edit file: b.ts') === 'edit'
     && classifyTool('Delete file: c.ts') === 'del' && classifyTool('Read File') === 'read'
     && classifyTool('Grep: TODO') === 'read' && classifyTool('Web Search') === 'read'
