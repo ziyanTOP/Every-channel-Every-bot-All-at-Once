@@ -103,7 +103,12 @@ function toSet(s) {
   return new Set((s || '').split(',').map(x => x.trim()).filter(Boolean));
 }
 
-const STATE_FILE = path.join(__dirname, 'state', 'sessions.json');
+// 实例名：multi.js 为每个项目注入 INSTANCE_NAME，隔离 state/pid，支持一机多桥
+const INSTANCE_NAME = (process.env.INSTANCE_NAME || 'default').trim().replace(/[^\w.-]/g, '_') || 'default';
+
+const STATE_FILE = INSTANCE_NAME === 'default'
+  ? path.join(__dirname, 'state', 'sessions.json')
+  : path.join(__dirname, 'state', INSTANCE_NAME, 'sessions.json');
 function normalizeState(s) {
   if (!s || typeof s !== 'object') return { sessions: {} };
   if (!s.sessions || typeof s.sessions !== 'object') s.sessions = {};
@@ -1381,13 +1386,13 @@ async function boot() {
     console.error('[FATAL] FEISHU_APP_ID / FEISHU_APP_SECRET 未配置（复制 .env.example 为 .env）');
     process.exit(1);
   }
-  // 单实例守护：多实例会分流事件，导致绑定/审批状态错乱
-  const pidFile = path.join(__dirname, 'bridge.pid');
+  // 单实例守护（按实例名隔离）：同一飞书应用多连接会分流事件，导致绑定/审批状态错乱
+  const pidFile = path.join(__dirname, INSTANCE_NAME === 'default' ? 'bridge.pid' : `bridge-${INSTANCE_NAME}.pid`);
   try {
     const other = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
     if (other && other !== process.pid) {
       process.kill(other, 0);   // 不抛 = 进程还活着
-      console.error(`[FATAL] 检测到另一个 bridge 正在运行（pid=${other}）。多实例会导致事件分流、/attach 绑定错乱。\n        先停掉它：kill ${other}（或 npm run stop:bg），再重新启动`);
+      console.error(`[FATAL] 实例 ${INSTANCE_NAME} 已有另一个 bridge 在运行（pid=${other}）。同一飞书应用起多连接会分流事件。\n        先停掉它：kill ${other}（或 npm run stop:bg），再重新启动`);
       process.exit(1);
     }
   } catch { /* pid 文件不存在或进程已死 → 残留文件，继续启动 */ }
@@ -1427,7 +1432,9 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     console.log(`[bye] ${sig}: stopping ${workers.size} worker(s)`);
     for (const w of workers.values()) w.stop();
-    try { fs.rmSync(path.join(__dirname, 'bridge.pid'), { force: true }); } catch { /* ignore */ }
+    try {
+      fs.rmSync(path.join(__dirname, INSTANCE_NAME === 'default' ? 'bridge.pid' : `bridge-${INSTANCE_NAME}.pid`), { force: true });
+    } catch { /* ignore */ }
     setTimeout(() => process.exit(0), 1000);
   });
 }

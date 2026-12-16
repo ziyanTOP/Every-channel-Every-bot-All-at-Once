@@ -5,3 +5,7 @@ node_modules/
 state/
 *.log
 bridge.pid
+bridge-*.pid
+multi.pid
+# 多实例真实配置（含各应用密钥），只提交 example
+projects.json

@@ -7,7 +7,10 @@
     "start": "node bridge.js",
     "start:bg": "mkdir -p logs && nohup node bridge.js >> logs/bridge.log 2>&1 & sleep 1; if [ -f bridge.pid ]; then echo \"started pid=$(cat bridge.pid), log=logs/bridge.log\"; else echo '启动失败或仍在握手，看 logs/bridge.log'; fi",
     "stop:bg": "kill $(cat bridge.pid) 2>/dev/null && rm -f bridge.pid && echo stopped || echo 'no pidfile'",
+    "start:multi:bg": "mkdir -p logs && nohup node multi.js >> logs/multi.log 2>&1 & sleep 1; if [ -f multi.pid ]; then echo \"multi pid=$(cat multi.pid), log=logs/multi.log\"; else echo '启动失败，看 logs/multi.log'; fi",
+    "stop:multi:bg": "kill $(cat multi.pid) 2>/dev/null && rm -f multi.pid && echo stopped || echo 'no pidfile'",
     "logs": "tail -f logs/bridge.log",
+    "logs:multi": "tail -f logs/multi.log",
     "selftest": "node bridge.js --selftest"
   },
   "keywords": [],

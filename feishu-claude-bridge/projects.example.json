@@ -1,0 +1,20 @@
+[
+  {
+    "name": "mdm",
+    "FEISHU_APP_ID": "cli_aaa",
+    "FEISHU_APP_SECRET": "secret_aaa",
+    "CLAUDE_PROJECT_DIR": "/Users/agiuser/Work/mdm",
+    "ALLOWED_CHAT_IDS": "oc_xxx1",
+    "OWNER_USERS": "ou_ziyan",
+    "BYPASS_PERMISSIONS": "true",
+    "IDLE_TIMEOUT_MIN": "30"
+  },
+  {
+    "name": "other-repo",
+    "FEISHU_APP_ID": "cli_bbb",
+    "FEISHU_APP_SECRET": "secret_bbb",
+    "CLAUDE_PROJECT_DIR": "/Users/agiuser/Work/other",
+    "ALLOWED_CHAT_IDS": "oc_xxx2",
+    "OWNER_USERS": "ou_ziyan"
+  }
+]
