@@ -260,10 +260,26 @@ export function formatGroupContext(items, excludeMessageId) {
       || '未知';
     const text = extractInboundText({ message_type: m.msg_type, content: m.body?.content });
     const clean = stripMentions(text);
-    lines.push(`[${name}] ${clean || `[${m.msg_type || '消息'}]`}`);
+    const imgs = extractImages(m.msg_type, m.body?.content).length;
+    const fallback = m.msg_type === 'image' ? '[image]' : (imgs ? `[图片×${imgs}]` : `[${m.msg_type || '消息'}]`);
+    lines.push(`[${name}] ${clean ? (imgs ? `${clean} [图片×${imgs}]` : clean) : fallback}`);
   }
   if (!lines.length) return '';
   return `【群聊最近 ${lines.length} 条消息 —— 背景上下文，不是对你说的话】\n${lines.join('\n')}\n\n`;
+}
+
+/** 从群聊历史消息里收集图片（时间正序；跳过当前消息/机器人/已删除），供随当前回合一起送给模型 */
+export function collectContextImages(items, excludeMessageId) {
+  const chronological = [...(items ?? [])].reverse();
+  const out = [];
+  for (const m of chronological) {
+    if (!m || m.deleted || m.message_id === excludeMessageId) continue;
+    if (m.sender?.sender_type === 'app') continue;
+    for (const key of extractImages(m.msg_type, m.body?.content)) {
+      out.push({ messageId: m.message_id, imageKey: key });
+    }
+  }
+  return out;
 }
 
 /** 群聊回复/审批请求自动 @ 提问人用的 <at> 前缀（openId 空则返回 ''） */
@@ -683,7 +699,7 @@ export function toStartParam(sinceTs, nowSec = Math.floor(Date.now() / 1000)) {
 }
 
 async function fetchGroupContext(chatId, excludeMessageId, sinceTs) {
-  if (!GROUP_CONTEXT_ENABLED) return { text: '', watermark: 0 };
+  if (!GROUP_CONTEXT_ENABLED) return { text: '', watermark: 0, images: [] };
   try {
     const st = toStartParam(sinceTs);
     const res = await client.im.v1.message.list({
@@ -711,13 +727,14 @@ async function fetchGroupContext(chatId, excludeMessageId, sinceTs) {
     return {
       text: formatGroupContext(items, excludeMessageId),
       watermark: maxCreateTime(items),   // 含被排除的当前消息 → 下轮不再重复
+      images: collectContextImages(items, excludeMessageId),   // 上下文里新带的图片也随本回合送给模型
     };
   } catch (e) {
     // 打印飞书返回体里的真实错误码（HTTP 400 的笼统消息没有诊断价值）
     const d = e?.response?.data;
     console.error(`[group context fail] code=${d?.code ?? '-'} msg=${d?.msg ?? (e?.message || e)}` +
       '（多为缺 im:message.group_msg 权限或未发布版本；234006=机器人不在群里）');
-    return { text: '', watermark: 0 };
+    return { text: '', watermark: 0, images: [] };
   }
 }
 
@@ -730,6 +747,7 @@ function bumpCtxWatermark(chatId, ts) {
 // ─── 入站图片：下载消息资源 → ACP image 块 ─────────────────────────────
 const IMAGE_MAX_BYTES = 4 * 1024 * 1024;   // base64 后约 5.3MB，贴近 Anthropic 单图上限
 const IMAGE_MIME_OK = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp']);
+const MAX_INBOUND_IMAGES = 4;              // 单回合最多送 4 张图（当前消息 + 群聊上下文里的图片）
 function streamToBuffer(stream) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -964,12 +982,14 @@ class ChatWorker {
     this.compact = isGroup && GROUP_COMPACT_CARD;   // 群聊精简卡片：少占屏，不刷走人的对话
     // 群聊上下文在回合真正开始时才按最新水位线增量拉取（上一回合 finally 已推进水位线）：
     // 排队中的 @ 不会重复带上一回合已经带过的消息
+    let ctxImages = [];
     if (isGroup && !context) {
       const r = await fetchGroupContext(this.chatId, messageId, state.sessions[this.chatId]?.lastCtxTs ?? 0);
       context = r.text;
       watermark = r.watermark;
+      ctxImages = r.images ?? [];
     }
-    console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup} 内容="${text.replace(/\s+/g, ' ').slice(0, 100)}"`);
+    console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'}${ctxImages.length ? ` ctxImgs=${ctxImages.length}` : ''} group=${isGroup} 内容="${text.replace(/\s+/g, ' ').slice(0, 100)}"`);
     // 回复自动 @ 提问人（群聊+单聊都提醒；<at> 留空文案时飞书自动渲染姓名）
     this.askerAt = AT_ASKER ? atPrefix(openId) : '';
 
@@ -1017,14 +1037,21 @@ class ChatWorker {
 
     try {
       const blocks = [{ type: 'text', text: promptText }];
-      if (images.length) {   // 入站图片 → ACP image 块（适配器声明了 promptCapabilities.image）
+      // 入站图片 → ACP image 块（适配器声明了 promptCapabilities.image）：
+      // 当前消息的图片 + 群聊上下文里新带的图片（如先发图再 @ 机器人），按时间顺序，最多 4 张（保留最新的）
+      const pendingImgs = [
+        ...ctxImages,
+        ...images.map(key => ({ messageId, imageKey: key })),
+      ];
+      const pickedImgs = pendingImgs.slice(-MAX_INBOUND_IMAGES);
+      if (pickedImgs.length) {
         let failed = 0;
-        for (const key of images.slice(0, 4)) {   // 单条消息最多带 4 张
-          const img = await downloadImage(messageId, key);
+        for (const it of pickedImgs) {
+          const img = await downloadImage(it.messageId, it.imageKey);
           if (img) blocks.push(img); else failed++;
         }
         if (failed) blocks[0].text += `\n（注：${failed} 张图片下载失败或格式/大小不支持）`;
-        console.log(`[img] ${images.length - failed}/${images.length} 张随消息送入会话`);
+        console.log(`[img] ${pickedImgs.length - failed}/${pickedImgs.length} 张随消息送入会话（当前消息 ${images.length} + 上下文 ${ctxImages.length}）`);
       }
       const promptReq = this.ctx.request(acp.methods.agent.session.prompt, {
         sessionId: this.sessionId,
@@ -1654,6 +1681,14 @@ function runSelfTest() {
   ok('ctx: chronological order', ctx.indexOf('最早讨论') < ctx.indexOf('最新问题'));
   ok('ctx: image placeholder', ctx.includes('[image]'));
   ok('ctx: empty items -> empty string', formatGroupContext([], 'x') === '');
+  const ctxImgs = collectContextImages(ctxItems, 'om_cur');
+  ok('ctx: collects images from history in order (skips current/bot/deleted)',
+    ctxImgs.length === 1 && ctxImgs[0].messageId === 'om_img' && ctxImgs[0].imageKey === 'img_x');
+  const postItem = { message_id: 'om_post', msg_type: 'post', sender: { id: 'ou_f', sender_type: 'user', sender_name: '钱七' },
+    body: { content: JSON.stringify({ content: [[{ tag: 'text', text: '看下这个报错' }, { tag: 'img', image_key: 'img_p1' }], [{ tag: 'img', image_key: 'img_p2' }]] }) } };
+  ok('ctx: post text+images marker & collection',
+    formatGroupContext([postItem], 'x').includes('看下这个报错 [图片×2]')
+    && collectContextImages([postItem], 'x').map(i => i.imageKey).join(',') === 'img_p1,img_p2');
 
   const opts = [{ optionId: 'allow', name: '允许' }, { optionId: 'deny', name: '拒绝' }];
   ok('perm reply "1" -> first option', parsePermissionReply('1', opts).outcome.optionId === 'allow');
