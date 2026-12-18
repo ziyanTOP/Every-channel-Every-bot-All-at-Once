@@ -289,6 +289,21 @@ export function stripTLines(text) {
   return String(text || '').replace(/^[ \t]*#T[^\n]*\n+/gm, '');
 }
 
+/** 提取正文末尾的「#A 话题回复」约定行（#A [@姓名] 提示语），返回剥离后的正文与行动文案 */
+export function extractActionLine(text) {
+  const s = String(text || '');
+  const m = s.match(/^[ \t]*#A[:：\s]+([^\n]+)$/m);
+  if (!m) return { body: s, action: '' };
+  const action = m[1].trim();
+  const body = s.replace(m[0], '').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  return { body, action };
+}
+
+/** 卡片展示用：剥离 #A 行（话题回复内容不上卡） */
+export function stripActionLines(text) {
+  return String(text || '').replace(/^[ \t]*#A[:：\s]+[^\n]*\n?/gm, '');
+}
+
 /**
  * 回合展示段 → 卡片正文 markdown：文字段剥 #T 行，工具段引用行带 ⏳/✅/❌ 状态。
  * 长任务防护：只保留最近 maxTools 条工具行，更早的折叠为一行计数
@@ -307,7 +322,7 @@ export function renderSegments(segs, { maxTools = 12 } = {}) {
       const mark = s.status === 'failed' ? '❌' : s.status === 'completed' ? '✅' : '⏳';
       parts.push(`> ${mark} 🔧 #${s.n} ${s.title}`);
     } else {
-      const t = stripAtNames(stripImageRefs(stripTLines(s.text)));
+      const t = stripAtNames(stripImageRefs(stripActionLines(stripTLines(s.text))));
       if (t.trim()) parts.push(t);
     }
   }
@@ -356,9 +371,12 @@ export function compactFooter(s, dur) {
 
 /** 桥接规则前缀：群聊精简卡片时附加"回答要精简"的 prompt 约束（避免长文刷屏） */
 export function buildBridgeRule({ concise = false, allowedImageDirs = [] } = {}) {
-  let r = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
-    + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
-    + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片标题），然后空一行再写正文。\n';
+  let r = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。\n'
+    + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片标题），然后空一行再写正文。\n'
+    + '卡片下方会有一条话题回复用来 @ 人并提醒：在最终回复最后单独一行写「#A [@姓名] <提示语>」即可自定义文案与 @ 对象'
+    + '（例如「#A @张三 代码已改完，请 review」「#A @李四 探查完成，请指示下一步」「#A 报告已出，请给方向」）。'
+    + '不写 @姓名 时默认 @ 提问者；若提问者让你产出后通知/交给别人，或语义上下一步该由别人处理，就 @ 对应的人（姓名须来自群聊上下文中的成员）。'
+    + '不写 #A 行时桥接默认 @ 提问者并说「回复已完成，见上方卡片」。正文里的 @姓名 会被剥离，仅作为话题回复的 @ 对象。\n';
   if (allowedImageDirs?.length) {
     r += '【发图片】需要在回复里附带图片时，在正文中写 markdown 图片语法「![说明](/图片绝对路径.png)」，'
       + `图片必须在这些目录内：${allowedImageDirs.join('、')}；桥接会剥离该行，并在文字卡片后单独发送图片消息。\n`;
@@ -398,6 +416,38 @@ export function inlineMentions(text, roster) {
   return String(text || '').replace(
     /(?<![\w.@])@([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_·]{1,23})/gu,
     (all, name) => roster[name] ? `<at user_id="${roster[name]}">${name}</at>` : all);
+}
+
+/**
+ * 构造卡片话题回复：
+ * - 有 agent 的 #A 行动行：用它生成的文案，@ 它点名的人（花名册解析）；没点名默认 @ 提问者；
+ * - 没有 #A 行：回退旧文案「回复已完成，见上方卡片」，@ 提问者（群聊还带上正文 @ 到的人）。
+ * 返回 { text, targets, unresolved }；text 为空表示不发。
+ */
+export function buildThreadReply({ action = '', askerAt = '', askerName = '', roster = {}, bodyText = '' } = {}) {
+  const fallback = '回复已完成，见上方卡片';
+  if (action) {
+    const names = findMentionNames(action);
+    const plain = stripAtNames(action).replace(/\s+/g, ' ').trim() || fallback;
+    const targets = [];
+    const unresolved = [];
+    for (const n of names) {
+      const id = roster[n];
+      if (id) {
+        if (!targets.some(t => t.id === id)) targets.push({ name: n, id });
+      } else unresolved.push(n);
+    }
+    const parts = targets.map(t => `<at user_id="${t.id}">${t.name}</at>`);
+    if (!parts.length && askerAt) parts.push(askerAt.trim());
+    return { text: `${parts.join(' ')}${parts.length ? ' ' : ''}${plain}`.trim(), targets, unresolved };
+  }
+  const parts = [];
+  if (askerAt) parts.push(askerAt.trim());
+  for (const n of findMentionNames(bodyText)) {
+    if (roster[n] && n !== askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
+  }
+  if (!parts.length) return { text: '', targets: [], unresolved: [] };
+  return { text: `${parts.join(' ')} ${fallback}`, targets: [], unresolved: [] };
 }
 
 /** 从入站事件积累"群成员花名册"：name → open_id（无需通讯录权限） */
@@ -647,6 +697,17 @@ async function fetchGroupContext(chatId, excludeMessageId, sinceTs) {
       },
     });
     const items = res?.data?.items ?? [];
+    // 顺手把历史消息里的发言人补进花名册（agent 用 #A @姓名 时才能解析出 open_id）
+    let rosterChanged = false;
+    const chatRoster = (state.roster ??= {})[chatId] ??= {};
+    for (const m of items) {
+      const s = m?.sender;
+      if (s?.sender_type === 'user' && s.id && s.sender_name && chatRoster[s.sender_name] !== s.id) {
+        chatRoster[s.sender_name] = s.id;
+        rosterChanged = true;
+      }
+    }
+    if (rosterChanged) saveState();
     return {
       text: formatGroupContext(items, excludeMessageId),
       watermark: maxCreateTime(items),   // 含被排除的当前消息 → 下轮不再重复
@@ -931,7 +992,8 @@ class ChatWorker {
       concise: this.compact && GROUP_CONCISE_ANSWER,
       allowedImageDirs: ALLOWED_OUTBOUND_DIRS,
     });
-    const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
+    const who = senderName ? `（来自 ${senderName}）` : '';
+    const promptText = rule + (context ? `${context}【当前 @ 你的消息${who}】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
     const timer = THINKING_MS > 0 ? setTimeout(() => {
@@ -994,8 +1056,10 @@ class ChatWorker {
       const roster = state.roster?.[this.chatId] ?? {};
       const { title: agentTitle, body: segBodyRaw } = extractTitle(finalSeg);
       const segBody = stripTLines(segBodyRaw);   // 剥掉段中间漏网的 #T 行
+      // #A 行动行 → 话题回复文案与 @ 对象（不上卡）
+      const { body: segBodyNoAction, action } = extractActionLine(segBody);
       // 正文里的本地图片引用 → 剥离出来，卡片后单独发图片消息
-      const { body: segBodyClean, images: outImages } = extractOutboundImages(segBody, { projectDir: PROJECT_DIR });
+      const { body: segBodyClean, images: outImages } = extractOutboundImages(segBodyNoAction, { projectDir: PROJECT_DIR });
       const stats = statsLine(this.stats);
       const cleanOut = stats ? `${stats}\n\n${segBodyClean}`.trim() : segBodyClean;
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 30);
@@ -1015,16 +1079,16 @@ class ChatWorker {
       this.turnDone.resolve();
       if (deliveredMsg) {
         console.log(`[card] 定稿成功 msg=${deliveredMsg}`);
-        // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：提问人（群聊还带上正文 @ 到的成员）
-        if (this.askerAt && cleanOut) {
-          const parts = [];
-          if (this.askerAt) parts.push(this.askerAt.trim());
-          if (isGroup) for (const n of findMentionNames(cleanOut)) {
-            if (roster[n] && n !== this.askerName) parts.push(`<at user_id="${roster[n]}">${n}</at>`);
-          }
-          if (parts.length) {
-            const atText = `${parts.join(' ')} 回复已完成，见上方卡片`;
-            console.log(`[at] 话题回复提醒: ${parts.length} 人 → msg=${deliveredMsg}`);
+        // 卡片 @ 不了人 → 以"话题回复"形式挂在卡片下提醒：agent 可用 #A 行自定义文案与 @ 对象
+        if (this.askerAt && (cleanOut || action)) {
+          const reply = buildThreadReply({
+            action, askerAt: this.askerAt, askerName: this.askerName, roster,
+            bodyText: isGroup ? cleanOut : '',
+          });
+          if (reply.unresolved.length) console.warn(`[at] 花名册缺少 open_id，无法 @：${reply.unresolved.join('、')}`);
+          if (reply.text) {
+            const atText = reply.text;
+            console.log(`[at] 话题回复提醒 → msg=${deliveredMsg} 内容="${atText.replace(/\s+/g, ' ').slice(0, 80)}"`);
             const replyTo = client.im.v1.message.reply({
               path: { message_id: deliveredMsg },
               data: {
@@ -1729,6 +1793,27 @@ function runSelfTest() {
     stripAtNames('请 @李梓衍 @吴尚格 确认') === '请 确认'
     && stripAtNames('联系 dev@corp.com 或 v2@3 都不动') === '联系 dev@corp.com 或 v2@3 都不动'
     && renderSegments([{ type: 'text', text: '收尾 @张三 负责' }]) === '收尾 负责');
+  ok('bridge rule: #A thread-reply convention advertised', buildBridgeRule().includes('#A'));
+  const al1 = extractActionLine('正文第一段\n\n#A @李四 代码已改完，请 review');
+  ok('extractActionLine: strips #A line and keeps action text',
+    al1.body === '正文第一段' && al1.action === '@李四 代码已改完，请 review');
+  const al2 = extractActionLine('只有正文');
+  ok('extractActionLine: absent → action empty', al2.body === '只有正文' && al2.action === '');
+  ok('stripActionLines: #A line hidden from card display',
+    stripActionLines('正文\n#A 请给方向\n') === '正文\n'
+    && renderSegments([{ type: 'text', text: '正文\n#A 请给方向' }]).trim() === '正文');
+  const rosterT = { 张三: 'ou_zhang', 李四: 'ou_li' };
+  const tr1 = buildThreadReply({ action: '@李四 代码已改完，请 review', askerAt: '<at user_id="ou_zhang"></at>\n', roster: rosterT });
+  ok('buildThreadReply: #A names override asker', tr1.text === '<at user_id="ou_li">李四</at> 代码已改完，请 review'
+    && tr1.targets.length === 1 && tr1.targets[0].id === 'ou_li');
+  const tr2 = buildThreadReply({ action: '报告已出，请给方向', askerAt: '<at user_id="ou_zhang"></at>\n', roster: rosterT });
+  ok('buildThreadReply: no mention in #A → defaults to asker', tr2.text === '<at user_id="ou_zhang"></at> 报告已出，请给方向');
+  const tr3 = buildThreadReply({ action: '@王五 请确认', askerAt: '<at user_id="ou_zhang"></at>\n', roster: rosterT });
+  ok('buildThreadReply: unknown name falls back to asker and reports unresolved',
+    tr3.text === '<at user_id="ou_zhang"></at> 请确认' && tr3.unresolved.length === 1 && tr3.unresolved[0] === '王五');
+  const tr4 = buildThreadReply({ askerAt: '<at user_id="ou_zhang"></at>\n', askerName: '张三', roster: rosterT, bodyText: '已处理 @李四' });
+  ok('buildThreadReply: no #A → legacy fallback text + body mentions',
+    tr4.text === '<at user_id="ou_zhang"></at> <at user_id="ou_li">李四</at> 回复已完成，见上方卡片');
 
   const nested = { event: { token: 't1', operator: { open_id: 'ou_x' }, action: { tag: 'button', value: { a: 'perm', p: 'p1', o: 'allow' } }, context: { open_message_id: 'om_1', open_chat_id: 'oc_1' } }, event_id: 'ev1' };
   const ne = normalizeCardEvent(nested);
