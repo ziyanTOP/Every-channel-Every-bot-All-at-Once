@@ -957,11 +957,18 @@ class ChatWorker {
     this.child.kill('SIGTERM');
   }
 
-  async runTurn({ text, context, messageId, openId, isGroup, watermark, images = [], senderName = '' }) {
+  async runTurn({ text, context = '', messageId, openId, isGroup, watermark = 0, images = [], senderName = '' }) {
     this.turnActive = true;
     this.turnStartAt = Date.now();
     this.askerName = senderName;
     this.compact = isGroup && GROUP_COMPACT_CARD;   // 群聊精简卡片：少占屏，不刷走人的对话
+    // 群聊上下文在回合真正开始时才按最新水位线增量拉取（上一回合 finally 已推进水位线）：
+    // 排队中的 @ 不会重复带上一回合已经带过的消息
+    if (isGroup && !context) {
+      const r = await fetchGroupContext(this.chatId, messageId, state.sessions[this.chatId]?.lastCtxTs ?? 0);
+      context = r.text;
+      watermark = r.watermark;
+    }
     console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup} 内容="${text.replace(/\s+/g, ' ').slice(0, 100)}"`);
     // 回复自动 @ 提问人（群聊+单聊都提醒；<at> 留空文案时飞书自动渲染姓名）
     this.askerAt = AT_ASKER ? atPrefix(openId) : '';
@@ -1455,7 +1462,7 @@ async function route(chatId, text, messageId, context, openId, isGroup, ctxWater
     }
     const w0 = workers.get(chatId);
     if (w0 && !w0.dead) w0.stop();
-    state.sessions[chatId] = { sessionId, updatedAt: Date.now(), attached: true };
+    state.sessions[chatId] = { ...state.sessions[chatId], sessionId, updatedAt: Date.now(), attached: true };
     saveState();
     await sendText(chatId, `✅ 已绑定会话 ${sessionId}\n下一条消息将 resume 该会话（需 TUI 已退出、CLAUDE_PROJECT_DIR 一致）`);
     return;
@@ -1510,20 +1517,13 @@ function registerChannelHandlers() {
 
       let text = stripMentions(msg.content || '');
       const imageKeys = extractImages(msg.rawContentType, msg.raw?.content);
-      let context = '';
-      let ctxWatermark = 0;
       const isGroup = msg.chatType === 'group';
-      if (isGroup) {
-        if (GROUP_REQUIRE_MENTION && !msg.mentionedBot) return;       // 不@不回复
-        // 被 @ 了：增量拉取上次之后的新群消息（需 im:message.group_msg，失败静默降级）
-        const r = await fetchGroupContext(chatId, messageId, state.sessions[chatId]?.lastCtxTs ?? 0);
-        context = r.text;
-        ctxWatermark = r.watermark;
-      }
+      if (isGroup && GROUP_REQUIRE_MENTION && !msg.mentionedBot) return;       // 不@不回复
       if (!text.trim() && !imageKeys.length) return;
       if (!text.trim()) text = '（用户发送了图片）';
 
-      setImmediate(() => route(chatId, text, messageId, context, openId, isGroup, ctxWatermark, imageKeys, msg.senderName).catch(e => console.error('[route]', e)));
+      // 群聊上下文不在这里拉：交给 worker 在回合开始时按最新水位线拉（避免排队 @ 重复上下文）
+      setImmediate(() => route(chatId, text, messageId, '', openId, isGroup, 0, imageKeys, msg.senderName).catch(e => console.error('[route]', e)));
     } catch (e) {
       console.error('[handler]', e);
     }
