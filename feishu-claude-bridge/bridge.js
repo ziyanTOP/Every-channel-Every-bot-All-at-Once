@@ -70,6 +70,10 @@ const PLAN_THROTTLE_MS = 10_000;
 // 允许机器人把哪些本地目录的文件发回飞书（防外泄），逗号分隔；空 = 禁止
 const ALLOWED_OUTBOUND_DIRS = (process.env.ALLOWED_OUTBOUND_DIRS || '')
   .split(',').map(s => s.trim()).filter(Boolean).map(p => path.resolve(p));
+// 出站图片：agent 在正文里写 ![](/abs/path.png) → 桥接剥离该行并在卡片后单独发图片消息
+const MAX_OUTBOUND_IMAGES = Math.max(1, parseInt(process.env.MAX_OUTBOUND_IMAGES || '4', 10));
+const OUTBOUND_IMAGE_MAX_BYTES = 10 * 1024 * 1024;   // 飞书图片上传上限 10MB
+const OUTBOUND_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 
 // 表情回应：收到 GLANCE（👀类），完成换 DONE（✅）。合法 key 见开放平台"表情文案说明"
 const REACTIONS_ENABLED = (process.env.REACTIONS_ENABLED ?? 'true') !== 'false';
@@ -212,6 +216,37 @@ export function isAllowedOutboundPath(p, allowedDirs) {
   return allowedDirs.some(d => abs.startsWith(d + path.sep) || abs === d);
 }
 
+/** 从 agent 正文提取 markdown 图片引用 ![说明](路径)，返回剥离后的正文与图片列表（相对路径按项目根解析） */
+export function extractOutboundImages(text, { projectDir = '' } = {}) {
+  const images = [];
+  const body = String(text || '').replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_m, alt, raw) => {
+    const p = raw.trim().replace(/^<|>$/g, '');
+    if (p) images.push({ alt: alt.trim(), path: path.isAbsolute(p) ? p : path.resolve(projectDir, p) });
+    return '';
+  }).replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  return { body, images };
+}
+
+/** 卡片展示用：剥离 markdown 图片引用（图片由桥接单独发送，不在正文露出本地路径） */
+export function stripImageRefs(text) {
+  return String(text || '').replace(/!\[[^\]]*\]\([^)\n]+\)/g, '');
+}
+
+/** 出站图片校验：白名单目录内 + 支持的格式 + 非空 + 不超 10MB */
+export function validateOutboundImage(p, allowedDirs, { maxBytes = OUTBOUND_IMAGE_MAX_BYTES } = {}) {
+  if (!isAllowedOutboundPath(p, allowedDirs)) return { ok: false, reason: '路径不在 ALLOWED_OUTBOUND_DIRS 白名单内' };
+  if (!OUTBOUND_IMAGE_EXTS.has(path.extname(p).toLowerCase())) return { ok: false, reason: '不是支持的图片格式（png/jpg/jpeg/webp/gif/bmp）' };
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return { ok: false, reason: '不是文件' };
+    if (!st.size) return { ok: false, reason: '空文件' };
+    if (st.size > maxBytes) return { ok: false, reason: `超过 ${Math.round(maxBytes / 1024 / 1024)}MB` };
+  } catch {
+    return { ok: false, reason: '文件不存在或不可读' };
+  }
+  return { ok: true };
+}
+
 /** 把 message.list 返回的 items（时间倒序）格式化为时间正序的背景上下文；无内容返回 '' */
 export function formatGroupContext(items, excludeMessageId) {
   const chronological = [...(items ?? [])].reverse();
@@ -272,7 +307,7 @@ export function renderSegments(segs, { maxTools = 12 } = {}) {
       const mark = s.status === 'failed' ? '❌' : s.status === 'completed' ? '✅' : '⏳';
       parts.push(`> ${mark} 🔧 #${s.n} ${s.title}`);
     } else {
-      const t = stripAtNames(stripTLines(s.text));
+      const t = stripAtNames(stripImageRefs(stripTLines(s.text)));
       if (t.trim()) parts.push(t);
     }
   }
@@ -320,10 +355,14 @@ export function compactFooter(s, dur) {
 }
 
 /** 桥接规则前缀：群聊精简卡片时附加"回答要精简"的 prompt 约束（避免长文刷屏） */
-export function buildBridgeRule({ concise = false } = {}) {
+export function buildBridgeRule({ concise = false, allowedImageDirs = [] } = {}) {
   let r = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
     + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
     + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片标题），然后空一行再写正文。\n';
+  if (allowedImageDirs?.length) {
+    r += '【发图片】需要在回复里附带图片时，在正文中写 markdown 图片语法「![说明](/图片绝对路径.png)」，'
+      + `图片必须在这些目录内：${allowedImageDirs.join('、')}；桥接会剥离该行，并在文字卡片后单独发送图片消息。\n`;
+  }
   if (concise) {
     r += '【回复要精简】本回复会以卡片展示在群聊里，请先给结论/结果，再只列必要细节；'
       + '不要复述排查过程，不要重复贴大段代码/日志/命令输出（需要时只贴关键几行）；'
@@ -533,6 +572,29 @@ async function sendCard(chatId, card) {
 async function patchCard(messageId, card) {
   // CardKit 卡片实体更新（channel 内部处理实体 ID 映射，无 inline 卡片限制）
   return channel.updateCard(messageId, card);
+}
+
+/** 发送 agent 正文里引用的本地图片（独立图片消息，best-effort；白名单/格式/大小校验不过就跳过并记日志） */
+async function sendOutboundImages(chatId, images) {
+  let sent = 0;
+  for (const img of (images || []).slice(0, MAX_OUTBOUND_IMAGES)) {
+    const v = validateOutboundImage(img.path, ALLOWED_OUTBOUND_DIRS);
+    if (!v.ok) {
+      console.error(`[img] 跳过外发图片 ${img.path}: ${v.reason}`);
+      continue;
+    }
+    try {
+      const r = await channel.send(chatId, { image: { source: img.path } });
+      sent++;
+      console.log(`[img] 已发送图片 ${img.path} → msg=${r?.messageId || '-'}`);
+    } catch (e) {
+      console.error(`[img] 发送图片失败 ${img.path}:`, errInfo(e));
+    }
+  }
+  if (images?.length > MAX_OUTBOUND_IMAGES) {
+    console.log(`[img] 本回合图片 ${images.length} 张，仅发送前 ${MAX_OUTBOUND_IMAGES} 张`);
+  }
+  return sent;
 }
 
 // ─── 表情回应（best-effort，失败不影响主流程） ─────────────────────────
@@ -865,7 +927,10 @@ class ChatWorker {
     this.turnDone = deferred();
     const eyeId = await addReaction(messageId, REACTION_RECEIVED);
     // 护栏：防止 Claude 用 Bash 直接调飞书 API 跨会话发消息（历史指令会被误执行）
-    const rule = buildBridgeRule({ concise: this.compact && GROUP_CONCISE_ANSWER });
+    const rule = buildBridgeRule({
+      concise: this.compact && GROUP_CONCISE_ANSWER,
+      allowedImageDirs: ALLOWED_OUTBOUND_DIRS,
+    });
     const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
@@ -929,15 +994,17 @@ class ChatWorker {
       const roster = state.roster?.[this.chatId] ?? {};
       const { title: agentTitle, body: segBodyRaw } = extractTitle(finalSeg);
       const segBody = stripTLines(segBodyRaw);   // 剥掉段中间漏网的 #T 行
+      // 正文里的本地图片引用 → 剥离出来，卡片后单独发图片消息
+      const { body: segBodyClean, images: outImages } = extractOutboundImages(segBody, { projectDir: PROJECT_DIR });
       const stats = statsLine(this.stats);
-      const cleanOut = stats ? `${stats}\n\n${segBody}`.trim() : segBody;
+      const cleanOut = stats ? `${stats}\n\n${segBodyClean}`.trim() : segBodyClean;
       const cardTitle = agentTitle || String(text).replace(/\s+/g, ' ').trim().slice(0, 30);
-      console.log(`[card] 定稿标题: ${cardTitle} | 统计: ${stats || '无工具'}`);
+      console.log(`[card] 定稿标题: ${cardTitle} | 统计: ${stats || '无工具'}${outImages.length ? ` | 图片: ${outImages.length} 张` : ''}`);
       const noOutClean = noOut;
       // 定稿必须落在卡片上：patch 原卡（重试一次）→ 失败发新卡 → 全失败才文本兜底。
       // header 已可正常更新，正文不再重复 ✅ 标题行。
       // 群聊精简：正文只留答复，统计+耗时压到一行页脚；私聊保持 统计行+答复。
-      const answer = stripAtNames(segBody).trim() || noOutClean;
+      const answer = stripAtNames(segBodyClean).trim() || (outImages.length ? '（图片见下方）' : noOutClean);
       const doneBody = this.compact ? answer : [stats, answer].filter(Boolean).join('\n\n');
       const finalCard = buildTurnCard({
         body: doneBody, title: cardTitle,
@@ -975,11 +1042,13 @@ class ChatWorker {
             );
           }
         }
-        return;
+      } else {
+        console.error('[stream] 卡片定稿全部失败 → 降级为文本消息发送');
+        const finalText = inlineMentions(this.askerAt + (cleanOut.trim() || noOutClean), roster);
+        await sendChunks(this.chatId, finalText);
       }
-      console.error('[stream] 卡片定稿全部失败 → 降级为文本消息发送');
-      const finalText = inlineMentions(this.askerAt + (cleanOut.trim() || noOutClean), roster);
-      await sendChunks(this.chatId, finalText);
+      // 文字卡片/文本发完后再单独发图片消息（群聊私聊都支持）
+      if (outImages.length) await sendOutboundImages(this.chatId, outImages);
     } catch (e) {
       this.stopStreamPump();
       this.cancel();   // 超时/异常都通知适配器中断，防 Claude 侧继续空转
@@ -1446,6 +1515,7 @@ async function boot() {
       textChunkLimit: CHUNK_LIMIT,            // 长文本自动分块
       streamThrottleMs: STREAM_THROTTLE_MS,   // 流式回填节流
       streamMaxElementChars: 20000,           // 元素超限自动换新卡片（官方限制 ~30000）
+      allowedFileDirs: ALLOWED_OUTBOUND_DIRS, // SDK 侧 realpath 白名单（防符号链接逃逸）
     },
     loggerLevel: Lark.LoggerLevel.info,
     logger: {   // 过滤掉无处理器的已读回执 warn（message_read 事件无需处理）
@@ -1628,6 +1698,30 @@ function runSelfTest() {
     buildBridgeRule().includes('#T') && !buildBridgeRule().includes('回复要精简')
     && buildBridgeRule({ concise: true }).includes('回复要精简')
     && buildBridgeRule({ concise: true }).includes('300 字'));
+  ok('bridge rule: image hint only when allowed dirs configured',
+    !buildBridgeRule().includes('【发图片】')
+    && buildBridgeRule({ allowedImageDirs: ['/tmp/out'] }).includes('【发图片】')
+    && buildBridgeRule({ allowedImageDirs: ['/tmp/out'] }).includes('/tmp/out'));
+  const ei = extractOutboundImages('已经改好了\n\n![改动说明](/tmp/shot.png)\n\n其余说明', { projectDir: '/proj' });
+  ok('extractOutboundImages: strips markdown refs and resolves paths',
+    ei.body === '已经改好了\n\n其余说明' && ei.images.length === 1 && ei.images[0].alt === '改动说明'
+    && ei.images[0].path === '/tmp/shot.png'
+    && extractOutboundImages('见 ![图](shots/a.png)', { projectDir: '/proj' }).images[0].path === '/proj/shots/a.png'
+    && extractOutboundImages('没有图片').images.length === 0);
+  ok('stripImageRefs: removes markdown image syntax for card display',
+    stripImageRefs('文字 ![alt](/a.png) 继续') === '文字  继续'
+    && renderSegments([{ type: 'text', text: '改完了\n![x](/tmp/a.png)' }]).trim() === '改完了');
+  const imgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-img-'));
+  const imgFile = path.join(imgDir, 'a.png');
+  fs.writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(imgDir, 'a.txt'), 'x');
+  ok('validateOutboundImage: allowlist + ext + existence',
+    validateOutboundImage(imgFile, [imgDir]).ok === true
+    && validateOutboundImage(imgFile, []).ok === false
+    && validateOutboundImage(imgFile, [path.join(imgDir, 'nope')]).ok === false
+    && validateOutboundImage(path.join(imgDir, 'a.txt'), [imgDir]).ok === false
+    && validateOutboundImage(path.join(imgDir, 'missing.png'), [imgDir]).ok === false);
+  fs.rmSync(imgDir, { recursive: true, force: true });
   ok('stripTLines: removes #T lines anywhere', stripTLines('先看代码\n#T 本次任务概括\n\n正文') === '先看代码\n正文'
     && stripTLines('普通回复') === '普通回复'
     && renderSegments([{ type: 'text', text: '叙述\n#T 漏网标题\n答复' }]) === '叙述\n答复');
