@@ -101,6 +101,8 @@ const SHOW_TOOL_PROGRESS = (process.env.SHOW_TOOL_PROGRESS ?? 'false') !== 'fals
 // 群聊精简卡片：工作态只显示一行进度（不流式叙述、不列工具行），定稿只留答复 + 一行页脚统计，
 // 避免群聊里卡片过高把人与人的对话刷出屏幕。设 false 恢复与私聊一致的完整卡片
 const GROUP_COMPACT_CARD = (process.env.GROUP_COMPACT_CARD ?? 'true') !== 'false';
+// 群聊精简卡片时附带"回答要精简"的 prompt 约束（默认开）
+const GROUP_CONCISE_ANSWER = (process.env.GROUP_CONCISE_ANSWER ?? 'true') !== 'false';
 
 function toSet(s) {
   return new Set((s || '').split(',').map(x => x.trim()).filter(Boolean));
@@ -315,6 +317,19 @@ export function compactProgressLine(s) {
 export function compactFooter(s, dur) {
   const st = statsLine(s);
   return st ? `${st} · ⏱ ${dur}s` : `⏱ 本次回复耗时 ${dur}s`;
+}
+
+/** 桥接规则前缀：群聊精简卡片时附加"回答要精简"的 prompt 约束（避免长文刷屏） */
+export function buildBridgeRule({ concise = false } = {}) {
+  let r = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
+    + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
+    + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片标题），然后空一行再写正文。\n';
+  if (concise) {
+    r += '【回复要精简】本回复会以卡片展示在群聊里，请先给结论/结果，再只列必要细节；'
+      + '不要复述排查过程，不要重复贴大段代码/日志/命令输出（需要时只贴关键几行）；'
+      + '总长尽量控制在 300 字以内，一两句话能讲清就不要展开。\n';
+  }
+  return r;
 }
 
 /** 飞书 SDK 报错提取 code/msg，日志用 */
@@ -850,9 +865,7 @@ class ChatWorker {
     this.turnDone = deferred();
     const eyeId = await addReaction(messageId, REACTION_RECEIVED);
     // 护栏：防止 Claude 用 Bash 直接调飞书 API 跨会话发消息（历史指令会被误执行）
-    const rule = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
-      + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
-      + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片标题），然后空一行再写正文。\n';
+    const rule = buildBridgeRule({ concise: this.compact && GROUP_CONCISE_ANSWER });
     const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
@@ -1611,6 +1624,10 @@ function runSelfTest() {
     && compactProgressLine({ tools: 5 }) === '⏳ 正在处理…（已调用 5 次工具）'
     && compactFooter({ tools: 0 }, '3.2') === '⏱ 本次回复耗时 3.2s'
     && compactFooter({ tools: 5, cmd: 5 }, '189.0') === '🔨 本次 5 次工具调用 · 5 命令 · ⏱ 189.0s');
+  ok('bridge rule: concise constraint only in compact group mode',
+    buildBridgeRule().includes('#T') && !buildBridgeRule().includes('回复要精简')
+    && buildBridgeRule({ concise: true }).includes('回复要精简')
+    && buildBridgeRule({ concise: true }).includes('300 字'));
   ok('stripTLines: removes #T lines anywhere', stripTLines('先看代码\n#T 本次任务概括\n\n正文') === '先看代码\n正文'
     && stripTLines('普通回复') === '普通回复'
     && renderSegments([{ type: 'text', text: '叙述\n#T 漏网标题\n答复' }]) === '叙述\n答复');
