@@ -98,6 +98,9 @@ const STREAM_THROTTLE_MS = parseInt(process.env.STREAM_THROTTLE_MS || '2000', 10
 const BYPASS_PERMISSIONS = (process.env.BYPASS_PERMISSIONS ?? 'true') !== 'false';
 // 中间过程（🔧 工具调用 / 📋 计划）默认不展示，只流式最终消息
 const SHOW_TOOL_PROGRESS = (process.env.SHOW_TOOL_PROGRESS ?? 'false') !== 'false';
+// 群聊精简卡片：工作态只显示一行进度（不流式叙述、不列工具行），定稿只留答复 + 一行页脚统计，
+// 避免群聊里卡片过高把人与人的对话刷出屏幕。设 false 恢复与私聊一致的完整卡片
+const GROUP_COMPACT_CARD = (process.env.GROUP_COMPACT_CARD ?? 'true') !== 'false';
 
 function toSet(s) {
   return new Set((s || '').split(',').map(x => x.trim()).filter(Boolean));
@@ -300,6 +303,18 @@ export function statsLine(s) {
     bits.push(`${s.other} 其他${names ? `（${names}${s.other > 3 ? ' 等' : ''}）` : ''}`);
   }
   return `🔨 本次 ${bits.join(' · ')}`;
+}
+
+/** 群聊精简模式：工作态一行进度（不流式叙述、不列工具行） */
+export function compactProgressLine(s) {
+  const n = s?.tools ?? 0;
+  return n ? `⏳ 正在处理…（已调用 ${n} 次工具）` : '⏳ 正在处理…';
+}
+
+/** 群聊精简模式：定稿页脚 = 统计 + 耗时（无工具则只留耗时） */
+export function compactFooter(s, dur) {
+  const st = statsLine(s);
+  return st ? `${st} · ⏱ ${dur}s` : `⏱ 本次回复耗时 ${dur}s`;
 }
 
 /** 飞书 SDK 报错提取 code/msg，日志用 */
@@ -688,6 +703,7 @@ class ChatWorker {
     this.turnCard = null;
     this.cardStart = null;
     this.segs = [];        // 卡片展示段（文字段 + 工具段）
+    this.compact = false;  // 群聊精简卡片模式（runTurn 按 isGroup 设置）
     this.turnDone = null;
     this.lastPatchAt = 0;
     this.patchTimer = null;
@@ -807,6 +823,7 @@ class ChatWorker {
     this.turnActive = true;
     this.turnStartAt = Date.now();
     this.askerName = senderName;
+    this.compact = isGroup && GROUP_COMPACT_CARD;   // 群聊精简卡片：少占屏，不刷走人的对话
     console.log(`[turn] ▶ chat=${this.chatId} text=${text.length}字 imgs=${images.length} ctx=${context ? `${context.length}字` : '无'} group=${isGroup} 内容="${text.replace(/\s+/g, ' ').slice(0, 100)}"`);
     // 回复自动 @ 提问人（群聊+单聊都提醒；<at> 留空文案时飞书自动渲染姓名）
     this.askerAt = AT_ASKER ? atPrefix(openId) : '';
@@ -835,7 +852,7 @@ class ChatWorker {
     // 护栏：防止 Claude 用 Bash 直接调飞书 API 跨会话发消息（历史指令会被误执行）
     const rule = '【桥接规则】禁止自行用 Bash/curl 调用飞书 API 发消息或 @ 人——会把回复发到错误的会话。'
       + '需要提醒某人时，直接在回复正文写「@姓名」，桥接会自动转成真实 @ 并送达。\n'
-      + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片正文首行的完成态摘要），然后空一行再写正文。\n';
+      + '最终回复的第一行必须是「#T <不超过15字的本次任务概括>」（单独一行，桥接会剥离并作为卡片标题），然后空一行再写正文。\n';
     const promptText = rule + (context ? `${context}【当前 @ 你的消息】\n${text}` : text);
 
     // 迟迟没有输出 → 先建流式卡片显示"思考中"
@@ -906,10 +923,13 @@ class ChatWorker {
       const noOutClean = noOut;
       // 定稿必须落在卡片上：patch 原卡（重试一次）→ 失败发新卡 → 全失败才文本兜底。
       // header 已可正常更新，正文不再重复 ✅ 标题行。
-      const doneBody = [stats, (stripAtNames(segBody).trim() || noOutClean)].filter(Boolean).join('\n\n');
+      // 群聊精简：正文只留答复，统计+耗时压到一行页脚；私聊保持 统计行+答复。
+      const answer = stripAtNames(segBody).trim() || noOutClean;
+      const doneBody = this.compact ? answer : [stats, answer].filter(Boolean).join('\n\n');
       const finalCard = buildTurnCard({
         body: doneBody, title: cardTitle,
-        footer: `⏱ 本次回复耗时 ${dur}s`, done: true,
+        footer: this.compact ? compactFooter(this.stats, dur) : `⏱ 本次回复耗时 ${dur}s`,
+        done: true,
       });
       const deliveredMsg = await this.deliverCard(finalCard, this.turnCard);
       this.turnDone.resolve();
@@ -965,8 +985,9 @@ class ChatWorker {
     }
   }
 
-  /** 工作态展示内容：叙述文字 + 工具行（⏳/✅/❌） */
+  /** 工作态展示内容：私聊=叙述文字 + 工具行（⏳/✅/❌）；群聊精简=一行进度 */
   displayBody() {
+    if (this.compact) return compactProgressLine(this.stats);
     return liveDisplay(renderSegments(this.segs));
   }
 
@@ -1024,7 +1045,7 @@ class ChatWorker {
       if (!this.turnCard || this.streamBroken || this.pushFrozen) return;
       await this.turnCard.update(buildTurnCard({
         body: this.displayBody(), title: this.qPreview,
-        footer: this.stats.tools ? `⏳ 已调用 ${this.stats.tools} 次工具` : '⏳ 正在生成…',
+        footer: this.compact ? '' : (this.stats.tools ? `⏳ 已调用 ${this.stats.tools} 次工具` : '⏳ 正在生成…'),
       }));
       this.rateLimitFails = 0;
     } catch (e) {
@@ -1050,7 +1071,7 @@ class ChatWorker {
   /** 节流刷新卡片 */
   scheduleStreamPatch() {
     if (this.streamBroken || this.pushFrozen) return;
-    if (renderSegments(this.segs).length > 24000) {   // 展示内容超长 → 冻结回填，定稿整卡 PUT 兜底
+    if (!this.compact && renderSegments(this.segs).length > 24000) {   // 展示内容超长 → 冻结回填，定稿整卡 PUT 兜底
       this.pushFrozen = true;
       console.log('[card] 展示内容超 24000 字 → 冻结回填，定稿时整卡替换');
       return;
@@ -1586,6 +1607,10 @@ function runSelfTest() {
   ok('statsLine: names the other bucket', statsLine({ tools: 5, cmd: 4, other: 1, otherNames: ['Task'] }) === '🔨 本次 5 次工具调用 · 4 命令 · 1 其他（Task）'
     && statsLine({ tools: 7, cmd: 4, other: 3, otherNames: ['Task', 'Agent', 'Web'] }) === '🔨 本次 7 次工具调用 · 4 命令 · 3 其他（Task、Agent、Web）'
     && statsLine({ tools: 8, cmd: 4, other: 4, otherNames: ['Task', 'Agent', 'Web', 'MCP'] }) === '🔨 本次 8 次工具调用 · 4 命令 · 4 其他（Task、Agent、Web 等）');
+  ok('compact card: one-line progress + footer stats', compactProgressLine({ tools: 0 }) === '⏳ 正在处理…'
+    && compactProgressLine({ tools: 5 }) === '⏳ 正在处理…（已调用 5 次工具）'
+    && compactFooter({ tools: 0 }, '3.2') === '⏱ 本次回复耗时 3.2s'
+    && compactFooter({ tools: 5, cmd: 5 }, '189.0') === '🔨 本次 5 次工具调用 · 5 命令 · ⏱ 189.0s');
   ok('stripTLines: removes #T lines anywhere', stripTLines('先看代码\n#T 本次任务概括\n\n正文') === '先看代码\n正文'
     && stripTLines('普通回复') === '普通回复'
     && renderSegments([{ type: 'text', text: '叙述\n#T 漏网标题\n答复' }]) === '叙述\n答复');
