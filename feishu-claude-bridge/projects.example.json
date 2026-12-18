@@ -7,7 +7,9 @@
     "ALLOWED_CHAT_IDS": "oc_xxx1",
     "OWNER_USERS": "ou_ziyan",
     "BYPASS_PERMISSIONS": "true",
-    "IDLE_TIMEOUT_MIN": "30"
+    "IDLE_TIMEOUT_MIN": "30",
+    "ALLOWED_OUTBOUND_DIRS": "/Users/agiuser/Work/mdm/screenshots,/Users/agiuser/Work/mdm/tmp",
+    "MAX_OUTBOUND_IMAGES": "4"
   },
   {
     "name": "other-repo",
@@ -15,6 +17,7 @@
     "FEISHU_APP_SECRET": "secret_bbb",
     "CLAUDE_PROJECT_DIR": "/Users/agiuser/Work/other",
     "ALLOWED_CHAT_IDS": "oc_xxx2",
-    "OWNER_USERS": "ou_ziyan"
+    "OWNER_USERS": "ou_ziyan",
+    "ALLOWED_OUTBOUND_DIRS": "/Users/agiuser/Work/other/screenshots"
   }
 ]
